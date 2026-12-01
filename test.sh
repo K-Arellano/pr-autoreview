@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Smoke test: runs review.sh's storage helpers and approval rule against a
+# throwaway MySQL database. Posts nothing, touches no real data. ./test.sh
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+[ -f "$ROOT/config.env" ] && . "$ROOT/config.env"
+: "${MYSQL_ARGS:=-uroot}"
+TEST_DB=pr_autoreview_test
+
+sed "s/pr_autoreview/$TEST_DB/" "$ROOT/db.sql" | mysql $MYSQL_ARGS
+trap 'mysql $MYSQL_ARGS -e "DROP DATABASE IF EXISTS $TEST_DB"' EXIT
+
+# Load the real helpers from review.sh, pointed at the test database.
+fn() { # print one function's source; one-line functions end on their own line
+  awk -v n="$1()" 'index($0, n) == 1 { f = 1 } f { print; if (/^}/ || (index($0, n) == 1 && /}$/)) exit }' "$ROOT/review.sh"
+}
+eval "$(fn db | sed "s/pr_autoreview/$TEST_DB/")"
+eval "$(fn sqlstr)"; eval "$(fn emit)"; eval "$(fn prev_review)"
+
+fails=0
+check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+
+# Hostile text must round-trip intact and never run as SQL.
+repo="o/r"; num=7; url="u"; sha=abc
+title=$'x\'); DROP TABLE events; -- \\ "quoted" ✅\ttab\nnewline'
+emit reviewing
+emit posted '{"event":"COMMENT","summary":"first","findings":[{"severity":"blocking","path":"a.php","line":3,"comment":"bad\nthing"}]}'
+emit posted '{"event":"COMMENT","summary":"second","findings":[]}'
+out="$(db <<<"SELECT data FROM events ORDER BY id")"
+check "one line per event" '[ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 3 ]'
+check "title round-trips" '[ "$(printf "%s\n" "$out" | head -1 | jq -r .title)" = "$title" ]'
+check "events table survived" '[ -n "$(db <<<"SHOW TABLES LIKE '\''events'\''")" ]'
+
+# Previous review: the latest posted one for that PR only.
+check "previous review is the latest" '[ "$(prev_review o/r 7 | head -1)" = "Summary: second" ]'
+check "no previous review elsewhere" '[ -z "$(prev_review o/r 8)" ]'
+
+key="o/r#7@abc@t"
+for _ in 1 2 3; do db <<<"INSERT INTO failures VALUES ($(sqlstr "$key"), 1) ON DUPLICATE KEY UPDATE attempts = attempts + 1"; done
+check "failures counted" '[ "$(db <<<"SELECT attempts FROM failures WHERE pr_key = $(sqlstr "$key")")" = 3 ]'
+db <<<"INSERT IGNORE INTO reviewed VALUES ($(sqlstr "$key"))"
+db <<<"INSERT IGNORE INTO reviewed VALUES ($(sqlstr "$key"))"
+check "reviewed lookup" '[ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(sqlstr "$key")")" ]'
+
+# Approval rule, using the exact jq program from review.sh.
+prog="$(awk '/payload="\$\(jq --arg sha/{f=1} f{print} f&&/<<<"\$review"\)"$/{exit}' "$ROOT/review.sh")"
+event() { sha=abc AUTO_APPROVE=$1 lines=$2 APPROVE_MAX_LINES=300 review="$3" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
+clean='{"summary":"s","findings":[]}'
+dirty='{"summary":"s","findings":[{"severity":"blocking","path":"a","line":1,"comment":"x"}]}'
+check "small clean PR approved" '[ "$(event true 300 "$clean")" = APPROVE ]'
+check "large clean PR only commented" '[ "$(event true 301 "$clean")" = COMMENT ]'
+check "AUTO_APPROVE=false never approves" '[ "$(event false 10 "$clean")" = COMMENT ]'
+check "findings never approved" '[ "$(event true 10 "$dirty")" = COMMENT ]'
+
+[ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
