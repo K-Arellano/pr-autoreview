@@ -67,6 +67,11 @@
   .finding code { font-size: 12px; color: var(--muted); }
   .finding .c { white-space: pre-wrap; word-break: break-word; }
   .err { color: var(--red); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 9px 14px; text-align: right; border-top: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-size: 12px; font-weight: 600; border-top: 0; }
+  th:first-child, td:first-child { text-align: left; white-space: normal; }
+  .scroll { overflow-x: auto; }
   @media (max-width: 640px) {
     .row > summary, .row > .line { grid-template-columns: 1fr; gap: 4px; }
     .meta { text-align: left; }
@@ -88,6 +93,10 @@
 
   <h2>Waiting on you</h2>
   <div class="list" id="queue"></div>
+
+  <h2>Stats</h2>
+  <div class="stats" id="totals" style="margin-top:0"></div>
+  <div class="list scroll" id="repos" style="margin-top:10px"></div>
 
   <h2>History</h2>
   <div class="list" id="history"></div>
@@ -119,6 +128,7 @@ function pill(e) {
   if (!e) return `<span class="pill wait">Not yet reviewed</span>`;
   if (e.status === "reviewing") return `<span class="pill run">Reviewing ${elapsed(e.time)}</span>`;
   if (e.status === "failed") return `<span class="pill fail">Failed</span>`;
+  if (e.status === "skipped") return `<span class="pill wait">Too large · review yourself</span>`;
   const label = e.blocking ? `${e.blocking} blocking · ${e.non_blocking} nb`
               : e.non_blocking ? `${e.non_blocking} non-blocking` : (e.event === "APPROVE" ? "Approved" : "No issues");
   const cls = e.status === "dry_run" ? "dry" : e.blocking ? "block" : e.non_blocking ? "nb" : "ok";
@@ -129,6 +139,7 @@ const prCell = (p) => `<div class="pr"><a class="t" href="${esc(p.url)}" target=
 
 function detail(e) {
   if (e.status === "failed") return `<div class="detail"><p class="err">${esc(e.error)}</p></div>`;
+  if (e.status === "skipped") return `<div class="detail"><p>${esc(e.reason)}</p></div>`;
   const f = (e.findings || []).map((x) => {
     const loc = x.path ? `<a href="${esc(e.url)}/files" target="_blank" rel="noopener"><code>${esc(x.path)}${x.line ? ":" + x.line : ""}</code></a>` : "<code>general</code>";
     return `<div class="finding"><span class="sev ${x.severity === "blocking" ? "b" : "n"}">${x.severity === "blocking" ? "BLOCKING" : "NON-BLOCKING"}</span>
@@ -158,6 +169,8 @@ function render() {
   ];
   $("stats").innerHTML = stats.map(([n, l]) => `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("");
 
+  renderStats();
+
   $("now").innerHTML = running.length ? running.map((e) =>
     `<div class="row"><div class="line">${pill(e)}${prCell(e)}<span class="meta">${esc(e.sha.slice(0, 7))}</span></div></div>`).join("")
     : `<div class="empty">Nothing in progress.</div>`;
@@ -174,6 +187,40 @@ function render() {
   }).join("") : `<div class="empty">No reviews yet.</div>`;
 }
 
+// Stats over every posted review, from the full event log (reviews[] is filled in poll()).
+let reviews = [];
+const dur = (s) => s == null ? "–" : s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+const pct = (a, b) => b ? `${Math.round((100 * a) / b)}%` : "–";
+const avg = (xs) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+function summarize(rs) {
+  const timed = rs.filter((r) => r.seconds != null).map((r) => r.seconds);
+  return {
+    n: rs.length,
+    approved: rs.filter((r) => r.event === "APPROVE").length,
+    blocking: rs.reduce((a, r) => a + (r.blocking || 0), 0),
+    nonBlocking: rs.reduce((a, r) => a + (r.non_blocking || 0), 0),
+    avgTime: avg(timed),
+  };
+}
+function renderStats() {
+  const t = summarize(reviews);
+  const tiles = [
+    [t.n, "Reviews posted"], [pct(t.approved, t.n), "Approved"],
+    [t.n ? (t.blocking / t.n).toFixed(1) : "–", "Blocking per review"],
+    [t.n ? (t.nonBlocking / t.n).toFixed(1) : "–", "Non-blocking per review"],
+    [dur(t.avgTime), "Avg review time"],
+  ];
+  $("totals").innerHTML = tiles.map(([n, l]) => `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("");
+  const byRepo = new Map();
+  for (const r of reviews) byRepo.set(r.repo, [...(byRepo.get(r.repo) || []), r]);
+  const rows = [...byRepo].map(([repo, rs]) => [repo, summarize(rs)]).sort((a, b) => b[1].n - a[1].n);
+  $("repos").innerHTML = rows.length ? `<table><thead><tr><th>Repository</th><th>Reviews</th><th>Approved</th>
+    <th>Blocking</th><th>Non-blocking</th><th>Avg time</th></tr></thead><tbody>${rows.map(([repo, s]) =>
+    `<tr><td>${esc(repo)}</td><td>${s.n}</td><td>${pct(s.approved, s.n)}</td><td>${s.blocking}</td>
+     <td>${s.nonBlocking}</td><td>${dur(s.avgTime)}</td></tr>`).join("")}</tbody></table>`
+    : `<div class="empty">No reviews posted yet.</div>`;
+}
+
 document.addEventListener("toggle", (ev) => {
   const k = ev.target.dataset?.k;
   if (k) ev.target.open ? open.add(k) : open.delete(k);
@@ -186,11 +233,17 @@ async function poll() {
       fetch("events.jsonl").then((r) => r.text()),
     ]);
     status = s.trim() ? JSON.parse(s) : null;
-    const last = new Map();
+    const last = new Map(), started = new Map(), posted = [];
     for (const line of ev.split("\n")) {
       if (!line.trim()) continue;
-      try { const e = JSON.parse(line); last.set(`${e.repo}#${e.number}@${e.sha}`, e); } catch {}
+      try {
+        const e = JSON.parse(line), k = `${e.repo}#${e.number}@${e.sha}`;
+        last.set(k, e);
+        if (e.status === "reviewing") started.set(k, e.time);
+        if (e.status === "posted") posted.push({ ...e, seconds: started.has(k) ? (new Date(e.time) - new Date(started.get(k))) / 1000 : null });
+      } catch {}
     }
+    reviews = posted;
     // A "reviewing" entry left behind by a run that has since ended is stale.
     latest = [...last.values()]
       .map((e) => e.status === "reviewing" && !status?.running ? { ...e, status: "failed", error: "Run ended before this review finished." } : e)
