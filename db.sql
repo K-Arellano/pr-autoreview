@@ -17,3 +17,12 @@ CREATE TABLE IF NOT EXISTS events (
 -- owner/repo#N@sha@requested_at keys that were reviewed or failed.
 CREATE TABLE IF NOT EXISTS reviewed (pr_key VARCHAR(400) PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS failures (pr_key VARCHAR(400) PRIMARY KEY, attempts INT NOT NULL);
+
+-- Your standing instructions per repo, added to every review prompt for it.
+CREATE TABLE IF NOT EXISTS repo_notes (
+  id         INT AUTO_INCREMENT PRIMARY KEY,
+  repo       VARCHAR(200) NOT NULL,
+  note       TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX (repo)
+);

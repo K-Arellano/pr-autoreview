@@ -52,6 +52,21 @@ row links to the PR and to the posted review; expand it to see the summary and
 every finding. It reads `status.json` and `events.jsonl` from
 `~/.local/state/pr-autoreview`.
 
+## Repo notes
+
+Standing instructions the reviewer follows for one repository, stored in MySQL
+(`repo_notes` table) and added to every review prompt for that repo. They override
+style and convention preferences, never real bugs or security issues.
+
+```sh
+./remember.sh geekeeasia/value-chain-api "Controllers may use Eloquent directly"
+./remember.sh geekeeasia/value-chain-api   # list that repo's notes
+./remember.sh                              # list every note
+./remember.sh --forget 3                   # delete note 3
+```
+
+Changes apply on the next run; no reinstall needed. You can also edit the table in TablePlus.
+
 ## Configuration (`config.env`)
 
 | Var | Default | |
