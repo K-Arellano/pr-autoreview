@@ -13,7 +13,6 @@ DRY_RUN="${_dry:-${DRY_RUN:-0}}"
 : "${AUTO_APPROVE:=true}"   # approve when Claude finds no issues
 : "${APPROVE_MAX_LINES:=300}" # ...and the PR changes at most this many lines
 : "${CLAUDE_TIMEOUT:=900}"    # seconds before a stuck review is killed
-: "${MAX_REVIEW_LINES:=2000}" # bigger PRs are left for a human, not reviewed
 : "${MAX_PRS_PER_RUN:=5}"
 : "${MAX_ATTEMPTS:=3}"      # give up on a PR head after this many failures
 : "${MODEL:=}"              # empty = Claude Code default
@@ -126,16 +125,6 @@ while read -r pr <&3; do
   [ "$(db <<<"SELECT attempts FROM failures WHERE pr_key = $(sqlstr "$key")")" -ge "$MAX_ATTEMPTS" ] 2>/dev/null && continue
 
   lines="$(jq '.additions + .deletions' <<<"$meta")"
-  if [ "$lines" -gt "$MAX_REVIEW_LINES" ]; then
-    log "skipping $url: $lines changed lines is over MAX_REVIEW_LINES=$MAX_REVIEW_LINES"
-    emit skipped "$(jq -cn --arg r "$lines changed lines is over the $MAX_REVIEW_LINES-line limit for automatic review. Review it yourself." '{reason: $r}')"
-    if [ "$DRY_RUN" != "1" ]; then
-      # Mark it handled so we don't alert every run; nothing is posted, so it stays in your queue.
-      db <<<"INSERT IGNORE INTO reviewed VALUES ($(sqlstr "$key"))"
-      notify "⚠️ Too large to auto-review: $repo#$num" "$title"
-    fi
-    continue
-  fi
 
   log "reviewing $url ($sha)"
   done_count=$((done_count + 1))

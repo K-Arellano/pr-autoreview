@@ -128,7 +128,6 @@ function pill(e) {
   if (!e) return `<span class="pill wait">Not yet reviewed</span>`;
   if (e.status === "reviewing") return `<span class="pill run">Reviewing ${elapsed(e.time)}</span>`;
   if (e.status === "failed") return `<span class="pill fail">Failed</span>`;
-  if (e.status === "skipped") return `<span class="pill wait">Too large · review yourself</span>`;
   const label = e.blocking ? `${e.blocking} blocking · ${e.non_blocking} nb`
               : e.non_blocking ? `${e.non_blocking} non-blocking` : (e.event === "APPROVE" ? "Approved" : "No issues");
   const cls = e.status === "dry_run" ? "dry" : e.blocking ? "block" : e.non_blocking ? "nb" : "ok";
@@ -139,7 +138,6 @@ const prCell = (p) => `<div class="pr"><a class="t" href="${esc(p.url)}" target=
 
 function detail(e) {
   if (e.status === "failed") return `<div class="detail"><p class="err">${esc(e.error)}</p></div>`;
-  if (e.status === "skipped") return `<div class="detail"><p>${esc(e.reason)}</p></div>`;
   const f = (e.findings || []).map((x) => {
     const loc = x.path ? `<a href="${esc(e.url)}/files" target="_blank" rel="noopener"><code>${esc(x.path)}${x.line ? ":" + x.line : ""}</code></a>` : "<code>general</code>";
     return `<div class="finding"><span class="sev ${x.severity === "blocking" ? "b" : "n"}">${x.severity === "blocking" ? "BLOCKING" : "NON-BLOCKING"}</span>
