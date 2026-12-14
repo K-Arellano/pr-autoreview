@@ -15,7 +15,7 @@ fn() { # print one function's source; one-line functions end on their own line
   awk -v n="$1()" 'index($0, n) == 1 { f = 1 } f { print; if (/^}/ || (index($0, n) == 1 && /}$/)) exit }' "$ROOT/review.sh"
 }
 eval "$(fn db | sed "s/pr_autoreview/$TEST_DB/")"
-eval "$(fn sqlstr)"; eval "$(fn emit)"; eval "$(fn prev_review)"; eval "$(fn repo_notes)"
+eval "$(fn sqlstr)"; eval "$(fn emit)"; eval "$(fn prev_review)"; eval "$(fn same_sha_review)";eval "$(fn repo_notes)"
 
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
@@ -34,6 +34,8 @@ check "events table survived" '[ -n "$(db <<<"SHOW TABLES LIKE '\''events'\''")"
 # Previous review: the latest posted one for that PR only.
 check "previous review is the latest" '[ "$(prev_review o/r 7 | head -1)" = "Summary: second" ]'
 check "no previous review elsewhere" '[ -z "$(prev_review o/r 8)" ]'
+check "same-commit review is reused" '[ "$(same_sha_review o/r 7 abc | jq -r .summary)" = second ]'
+check "new commit is not reused" '[ -z "$(same_sha_review o/r 7 def)" ]'
 
 # Repo notes: only that repo's, in order, hostile text intact.
 db <<<"INSERT INTO repo_notes (repo, note) VALUES ($(sqlstr o/r), $(sqlstr "first")), ($(sqlstr o/r), $(sqlstr "$title")), ($(sqlstr o/other), $(sqlstr "not mine"))"

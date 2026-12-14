@@ -48,6 +48,13 @@ prev_review() { # prev_review <repo> <number>
       "- [\(.severity)] \(if .path != "" then "\(.path):\(.line)" else "general" end): \(.comment)")'
 }
 
+# The review we last posted on this exact commit, as {summary, findings}, or nothing.
+same_sha_review() { # same_sha_review <repo> <number> <sha>
+  db <<<"SELECT JSON_OBJECT('summary', data->'$.summary', 'findings', data->'$.findings')
+         FROM events WHERE repo = $(sqlstr "$1") AND number = $(( $2 )) AND sha = $(sqlstr "$3")
+         AND status = 'posted' ORDER BY id DESC LIMIT 1"
+}
+
 # Your notes for this repo (see remember.sh), one "- note" per line, or nothing.
 repo_notes() { # repo_notes <repo>
   db <<<"SELECT note FROM repo_notes WHERE repo = $(sqlstr "$1") ORDER BY id" | sed 's/^/- /'
@@ -133,6 +140,11 @@ while read -r pr <&3; do
   set +e
   (
     set -euo pipefail
+    # Re-requested with no new commits: post the same review again, skip Claude.
+    review="$(same_sha_review "$repo" "$num" "$sha")"
+    if [ -n "$review" ]; then
+      log "no new commits since the last review; repeating it"
+    else # (body not indented: it holds multi-line prompt strings)
     REPO_DIR="$CACHE_DIR/repos/${repo//\//__}"
     if [ ! -d "$REPO_DIR/.git" ]; then
       gh repo clone "$repo" "$REPO_DIR" -- --filter=blob:none --no-checkout --quiet
@@ -232,6 +244,7 @@ $others
       exit 2
     fi
     review="$(jq '.structured_output' <<<"$out")"
+    fi
 
     payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" \
       --argjson lines "$lines" --argjson max "$APPROVE_MAX_LINES" '
