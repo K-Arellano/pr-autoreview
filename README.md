@@ -5,8 +5,9 @@ using Claude Code on your **Claude subscription** (no API key), and posts the re
 as a review under your GitHub account.
 
 - Each finding is tagged 🔴 **Blocking** or 🟡 **Non-blocking**, inline on the diff.
-- No findings → the PR is **approved** (set `AUTO_APPROVE=false` to only comment).
-- Findings → a `COMMENT` review (it never requests changes).
+- Nothing blocking → the PR is **approved**, with any non-blocking findings as comments
+  (set `AUTO_APPROVE=false` to only comment).
+- Blocking findings → a `COMMENT` review (it never requests changes).
 
 Runs locally on your Mac via launchd every 15 minutes, so it only runs while the
 Mac is awake and you are logged in.
@@ -73,7 +74,7 @@ Changes apply on the next run; no reinstall needed. You can also edit the table 
 |---|---|---|
 | `OWNERS` | all | Orgs/users to limit to |
 | `EXCLUDE_REPOS` | none | `owner/repo` to skip |
-| `AUTO_APPROVE` | `true` | Approve when no findings |
+| `AUTO_APPROVE` | `true` | Approve when nothing is blocking |
 | `MAX_PRS_PER_RUN` | `5` | Protects your usage limits |
 | `MAX_ATTEMPTS` | `3` | Retries per PR head before giving up |
 | `MODEL` | Claude Code default | e.g. `sonnet` to save usage |

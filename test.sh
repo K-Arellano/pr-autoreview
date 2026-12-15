@@ -54,10 +54,13 @@ check "reviewed lookup" '[ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(
 prog="$(awk '/payload="\$\(jq --arg sha/{f=1} f{print} f&&/<<<"\$review"\)"$/{exit}' "$ROOT/review.sh")"
 event() { sha=abc AUTO_APPROVE=$1 lines=$2 APPROVE_MAX_LINES=300 review="$3" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
 clean='{"summary":"s","findings":[]}'
+nits='{"summary":"s","findings":[{"severity":"non-blocking","path":"a","line":1,"comment":"x"}]}'
 dirty='{"summary":"s","findings":[{"severity":"blocking","path":"a","line":1,"comment":"x"}]}'
 check "small clean PR approved" '[ "$(event true 300 "$clean")" = APPROVE ]'
 check "large clean PR only commented" '[ "$(event true 301 "$clean")" = COMMENT ]'
 check "AUTO_APPROVE=false never approves" '[ "$(event false 10 "$clean")" = COMMENT ]'
-check "findings never approved" '[ "$(event true 10 "$dirty")" = COMMENT ]'
+check "blocking findings never approved" '[ "$(event true 10 "$dirty")" = COMMENT ]'
+check "non-blocking only is approved" '[ "$(event true 10 "$nits")" = APPROVE ]'
+check "large non-blocking only is commented" '[ "$(event true 301 "$nits")" = COMMENT ]'
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

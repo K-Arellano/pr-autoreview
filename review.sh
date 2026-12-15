@@ -10,7 +10,7 @@ DRY_RUN="${_dry:-${DRY_RUN:-0}}"
 
 : "${OWNERS:=}"             # space-separated orgs/users to limit to; empty = all
 : "${EXCLUDE_REPOS:=}"      # space-separated owner/repo to skip
-: "${AUTO_APPROVE:=true}"   # approve when Claude finds no issues
+: "${AUTO_APPROVE:=true}"   # approve when Claude finds nothing blocking
 : "${APPROVE_MAX_LINES:=300}" # ...and the PR changes at most this many lines
 : "${CLAUDE_TIMEOUT:=900}"    # seconds before a stuck review is killed
 : "${MAX_PRS_PER_RUN:=5}"
@@ -254,17 +254,17 @@ $others
       | ($f | length - $b) as $nb
       | ($f | map(select(.path != "" and .line > 0))) as $inline
       | ($f | map(select(.path == "" or .line <= 0))) as $general
-      | (($f | length) == 0 and $approve == "true" and $lines <= $max) as $approved
+      | ($b == 0 and $approve == "true" and $lines <= $max) as $approved
       | {
           commit_id: $sha,
           event: (if $approved then "APPROVE" else "COMMENT" end),
           body: ([
             (if ($f | length) == 0 then "✅ No issues found."
-               + (if $approve == "true" and ($approved | not)
-                  then " Not auto-approved: \($lines) changed lines is over the \($max)-line limit, so this needs a human review."
-                  else "" end)
              elif $b > 0 then "**\($b) blocking**, \($nb) non-blocking — please address the blocking items before merging."
-             else "**0 blocking**, \($nb) non-blocking — nothing here should hold up the merge." end),
+             else "**0 blocking**, \($nb) non-blocking — nothing here should hold up the merge." end)
+            + (if $b == 0 and $approve == "true" and ($approved | not)
+               then " Not auto-approved: \($lines) changed lines is over the \($max)-line limit, so this needs a human review."
+               else "" end),
             "",
             .summary,
             (if ($general | length) > 0 then "\n**General**\n" + ($general | map("- \(tag) \(.comment)") | join("\n")) else empty end)
