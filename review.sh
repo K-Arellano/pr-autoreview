@@ -87,12 +87,20 @@ diff_lines() {
     }'
 }
 
-# macOS notification. Text goes in as argv, never into the AppleScript source,
-# so a PR title can't inject script.
-notify() { # notify <title> <message>
+# macOS notification. Clicking it opens <url> in the browser; without
+# terminal-notifier it falls back to osascript, where a click can't open a link.
+# Text goes in as argv, never into the AppleScript source, so a PR title can't
+# inject script.
+notify() { # notify <title> <message> <url> [sound]
+  local m="$2"
+  case "$m" in '['*|'('*|'{'*|'"'*|'<'*|'-'*|' '*) m="\\$m" ;; esac   # else it is rejected
+  if command -v terminal-notifier >/dev/null &&
+    terminal-notifier -title "$1" -message "$m" -open "$3" -sound "${4:-Basso}" </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
   osascript -e 'on run argv' \
-    -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Basso"' \
-    -e 'end run' "$1" "$2" >/dev/null 2>&1 || true
+    -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name (item 3 of argv)' \
+    -e 'end run' "$1" "$2" "${4:-Basso}" >/dev/null 2>&1 || true
 }
 
 # Dashboard feed: one events row per PR state change, plus a status snapshot file.
@@ -174,7 +182,7 @@ while read -r pr <&3; do
     log "already reviewed $url at $sha; leaving the re-request for you"
     if [ "$DRY_RUN" != "1" ]; then
       db <<<"INSERT IGNORE INTO reviewed VALUES ($(sqlstr "$key"))"
-      notify "👀 $repo#$num needs you" "Re-requested with no new commits: $title"
+      notify "👀 $repo#$num needs you" "Re-requested with no new commits: $title" "$url"
     fi
     continue
   fi
@@ -352,7 +360,11 @@ $others
     emit posted "$(jq -c --arg u "$(jq -r .html_url <<<"$resp")" '. + {review_url: $u}' <<<"$result")"
 
     blocking="$(jq .blocking <<<"$result")"
-    [ "$blocking" -eq 0 ] || notify "🔴 $blocking blocking on $repo#$num" "$title"
+    review_url="$(jq -r --arg pr "$url" '.html_url // $pr' <<<"$resp")"
+    message="$title — $(jq -r .summary <<<"$result")"
+    if [ "$blocking" -gt 0 ]; then notify "🔴 $blocking blocking on $repo#$num" "$message" "$review_url"
+    elif [ "$(jq -r .event <<<"$payload")" = APPROVE ]; then notify "✅ Approved $repo#$num" "$message" "$review_url" Glass
+    else notify "💬 Commented on $repo#$num, not approved" "$message" "$review_url" Glass; fi
   )
   rc=$?
   set -e

@@ -108,9 +108,10 @@ gh() {
     *) echo "$*" >>"$TMP/unexpected" ;;
   esac
 }
-osascript() { echo notified >>"$TMP/notified"; }
+osascript() { echo "${@: -3}" >>"$TMP/notified"; }
+terminal-notifier() { return 3; }   # not permitted: must fall back to osascript
 curl() { :; }
-export TMP; export -f gh osascript curl
+export TMP; export -f gh osascript curl terminal-notifier
 for _ in 1 2; do
   DRY_RUN=0 MYSQL_ARGS="$MYSQL_ARGS" STATE_DIR="$TMP/state" CACHE_DIR="$TMP/cache" bash "$TMP/review.sh" >>"$TMP/log" 2>&1 || echo "exit $?" >>"$TMP/unexpected"
 done
@@ -150,7 +151,32 @@ gh() {
   esac
 }
 check "an unreadable PR does not stop the run" '[ "$(full new COMPLETED)" = APPROVE ]'
-unset -f git perl gh real_gh
+check "dry runs do not notify" '[ "$(wc -l <"$TMP/notified" | tr -d " ")" = 1 ]'
+# A posted review notifies with its outcome (gh answers the post with a review URL).
+posted() { # posted <sha> <ci status>
+  gh() {
+    case "$*" in
+      "pr view bad"*) return 1 ;;
+      "pr view"*"--json headRefOid,statusCheckRollup"*) echo "{\"headRefOid\":\"$HEAD_AFTER\",\"statusCheckRollup\":[{\"name\":\"t\",\"status\":\"$CI_AFTER\",\"conclusion\":\"SUCCESS\"}]}" ;;
+      "pr view"*) real_gh "$@" | sed "s/\"abc\"/\"$HEAD_AFTER\"/" ;;
+      *"--input -"*) cat >/dev/null; echo '{"html_url":"r"}' ;;
+      *) real_gh "$@" ;;
+    esac
+  }
+  export -f gh
+  HEAD_AFTER=$1 CI_AFTER=$2 DRY_RUN=0 MYSQL_ARGS="$MYSQL_ARGS" STATE_DIR="$TMP/state" CACHE_DIR="$TMP/cache" \
+    bash "$TMP/review.sh" >>"$TMP/log" 2>&1
+  tail -1 "$TMP/notified"
+}
+check "approved review notifies" '[ "$(posted p1 COMPLETED)" = "✅ Approved o/r#7 t — s Glass" ]'
+check "held review notifies" '[ "$(posted p2 IN_PROGRESS)" = "💬 Commented on o/r#7, not approved t — s Glass" ]'
+terminal-notifier() { printf '%s|' "$@" >>"$TMP/clickable"; }
+export -f terminal-notifier
+posted p3 COMPLETED >/dev/null
+check "clicking opens the posted review" 'grep -qF -- "-message|t — s|-open|r|" "$TMP/clickable"'
+eval "$(fn notify)"; notify T "[GEEK-1] x" u
+check "bracketed titles are escaped" 'grep -qF -- "-message|\\[GEEK-1] x|-open|u|" "$TMP/clickable"'
+unset -f git perl gh real_gh terminal-notifier
 
 # Dashboard approve: only the exact open commit, saved without losing the title.
 sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/dashboard/serve.py" >"$TMP/dashboard/serve.py"

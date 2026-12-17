@@ -10,6 +10,9 @@ as a review under your GitHub account.
 - Auto-approval works for PRs of any size, but needs CI that isn't failing or
   still running (no CI is fine), and no commits pushed during the review. Otherwise it
   comments and says why; approve those from the dashboard.
+- Every posted review sends a macOS notification with the outcome and summary.
+  Click it to open the review: needs `brew install terminal-notifier`, allowed in
+  System Settings → Notifications. Otherwise you get a plain, non-clickable one.
 - Blocking findings → a `COMMENT` review (it never requests changes).
 
 Runs locally on your Mac via launchd every 15 minutes, so it only runs while the
