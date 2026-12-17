@@ -7,7 +7,7 @@ as a review under your GitHub account.
 - Each finding is tagged 🔴 **Blocking** or 🟡 **Non-blocking**, inline on the diff.
 - Nothing blocking → the PR is **approved**, with any non-blocking findings as comments
   (set `AUTO_APPROVE=false` to only comment).
-- Auto-approval also needs a small PR (`APPROVE_MAX_LINES`), CI that isn't failing or
+- Auto-approval works for PRs of any size, but needs CI that isn't failing or
   still running (no CI is fine), and no commits pushed during the review. Otherwise it
   comments and says why; approve those from the dashboard.
 - Blocking findings → a `COMMENT` review (it never requests changes).

@@ -52,18 +52,17 @@ check "reviewed lookup" '[ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(
 
 # Approval rule, using the exact jq program from review.sh.
 prog="$(awk '/payload="\$\(jq --arg sha/{f=1} f{print} f&&/<<<"\$review"\)"$/{exit}' "$ROOT/review.sh")"
-event() { sha=abc AUTO_APPROVE=$1 lines=$2 APPROVE_MAX_LINES=300 review="$3" ci="{\"state\":\"${4:-pass}\",\"names\":[\"t\"]}" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
+event() { sha=abc AUTO_APPROVE=$1 review="$2" ci="{\"state\":\"${3:-pass}\",\"names\":[\"t\"]}" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
 clean='{"summary":"s","findings":[]}'
 nits='{"summary":"s","findings":[{"severity":"non-blocking","path":"a","line":1,"comment":"x"}]}'
 dirty='{"summary":"s","findings":[{"severity":"blocking","path":"a","line":1,"comment":"x"}]}'
-check "small clean PR approved" '[ "$(event true 300 "$clean")" = APPROVE ]'
-check "large clean PR only commented" '[ "$(event true 301 "$clean")" = COMMENT ]'
-check "AUTO_APPROVE=false never approves" '[ "$(event false 10 "$clean")" = COMMENT ]'
-check "blocking findings never approved" '[ "$(event true 10 "$dirty")" = COMMENT ]'
-check "non-blocking only is approved" '[ "$(event true 10 "$nits")" = APPROVE ]'
-check "passing or no CI can be approved" '[ "$(event true 10 "$clean" pass)$(event true 10 "$clean" none)" = APPROVEAPPROVE ]'
+check "clean PR approved" '[ "$(event true "$clean")" = APPROVE ]'
+check "AUTO_APPROVE=false never approves" '[ "$(event false "$clean")" = COMMENT ]'
+check "blocking findings never approved" '[ "$(event true "$dirty")" = COMMENT ]'
+check "non-blocking only is approved" '[ "$(event true "$nits")" = APPROVE ]'
+check "passing or no CI can be approved" '[ "$(event true "$clean" pass)$(event true "$clean" none)" = APPROVEAPPROVE ]'
 for s in fail pending moved unknown; do
-  check "CI $s is not approved" '[ "$(event true 10 "$clean" $s)" = COMMENT ]'
+  check "CI $s is not approved" '[ "$(event true "$clean" $s)" = COMMENT ]'
 done
 ci() { jq -r -f "$ROOT/ci.jq" <<<"{\"statusCheckRollup\":$1}" | jq -r .state; }
 run() { echo "{\"__typename\":\"CheckRun\",\"name\":\"$1\",\"workflowName\":\"w\",\"status\":\"$2\",\"conclusion\":\"$3\",\"startedAt\":\"$4\"}"; }
@@ -74,7 +73,6 @@ check "ci: newest run of a check wins" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026
 check "ci: queued rerun beats old pass" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026-02),$(run a QUEUED "" 0001-01-01T00:00:00Z)]")" = pending ]'
 ctx='[{"__typename":"StatusContext","context":"x","state":"ERROR"}]'
 check "ci: commit statuses count" '[ "$(ci "$ctx")" = fail ]'
-check "large non-blocking only is commented" '[ "$(event true 301 "$nits")" = COMMENT ]'
 
 # Whole script, with gh stubbed: a re-request on an already reviewed commit posts
 # nothing, notifies once, and is not handled again on the next run.
@@ -86,7 +84,7 @@ gh() {
   case "$*" in
     "search prs"*) echo '[{"url":"u","number":7,"title":"t","repository":{"nameWithOwner":"o/r"}}]' ;;
     "api user"*) echo me ;;
-    "pr view"*) echo '{"headRefOid":"abc","baseRefName":"main","title":"t","body":"","author":{"login":"a"},"additions":1,"deletions":0}' ;;
+    "pr view"*) echo '{"headRefOid":"abc","baseRefName":"main","title":"t","body":"","author":{"login":"a"}}' ;;
     *timeline*) echo 2026-01-01T00:00:00Z ;;
     *) echo "$*" >>"$TMP/unexpected" ;;
   esac

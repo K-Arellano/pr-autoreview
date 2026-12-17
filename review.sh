@@ -11,7 +11,6 @@ DRY_RUN="${_dry:-${DRY_RUN:-0}}"
 : "${OWNERS:=}"             # space-separated orgs/users to limit to; empty = all
 : "${EXCLUDE_REPOS:=}"      # space-separated owner/repo to skip
 : "${AUTO_APPROVE:=true}"   # approve when Claude finds nothing blocking
-: "${APPROVE_MAX_LINES:=300}" # ...and the PR changes at most this many lines
 : "${CLAUDE_TIMEOUT:=900}"    # seconds before a stuck review is killed
 : "${MAX_PRS_PER_RUN:=5}"
 : "${MAX_ATTEMPTS:=3}"      # give up on a PR head after this many failures
@@ -123,7 +122,7 @@ while read -r pr <&3; do
   sha=""
   [[ " $EXCLUDE_REPOS " == *" $repo "* ]] && continue
 
-  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,additions,deletions,statusCheckRollup)"
+  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,statusCheckRollup)"
   prs="$(jq --arg u "$url" --argjson ci "$(jq -c -f "$ROOT/ci.jq" <<<"$meta")" \
     'map(if .url == $u then .ci = $ci else . end)' <<<"$prs")"
   write_status true "$prs"
@@ -149,8 +148,6 @@ while read -r pr <&3; do
     fi
     continue
   fi
-
-  lines="$(jq '.additions + .deletions' <<<"$meta")"
 
   log "reviewing $url ($sha)"
   done_count=$((done_count + 1))
@@ -269,8 +266,7 @@ $others
       ci='{"state":"unknown","names":[]}'
     fi
 
-    payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" \
-      --argjson lines "$lines" --argjson max "$APPROVE_MAX_LINES" --argjson ci "$ci" '
+    payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" --argjson ci "$ci" '
       def tag: if .severity == "blocking" then "🔴 **Blocking**" else "🟡 **Non-blocking**" end;
       (.findings // []) as $f
       | ($f | map(select(.severity == "blocking")) | length) as $b
@@ -278,13 +274,12 @@ $others
       | ($f | map(select(.path != "" and .line > 0))) as $inline
       | ($f | map(select(.path == "" or .line <= 0))) as $general
       | ($ci.names | if length > 0 then " (" + (map("`\(.)`") | join(", ")) + ")" else "" end) as $checks
-      | [ (if $lines > $max then "\($lines) changed lines is over the \($max)-line limit, so this needs a human review" else empty end),
-          (if $ci.state == "fail" then "CI is failing\($checks)"
+      | (if $ci.state == "fail" then "CI is failing\($checks)"
            elif $ci.state == "pending" then "CI is still running\($checks)"
            elif $ci.state == "moved" then "new commits were pushed during this review"
            elif $ci.state == "unknown" then "CI status could not be read"
-           else empty end) ] as $held
-      | ($b == 0 and $approve == "true" and $held == []) as $approved
+           else null end) as $held
+      | ($b == 0 and $approve == "true" and $held == null) as $approved
       | {
           commit_id: $sha,
           event: (if $approved then "APPROVE" else "COMMENT" end),
@@ -293,7 +288,7 @@ $others
              elif $b > 0 then "**\($b) blocking**, \($nb) non-blocking — please address the blocking items before merging."
              else "**0 blocking**, \($nb) non-blocking — nothing here should hold up the merge." end)
             + (if $b == 0 and $approve == "true" and ($approved | not)
-               then " Not auto-approved: \($held | join("; "))."
+               then " Not auto-approved: \($held)."
                else "" end),
             "",
             .summary,
