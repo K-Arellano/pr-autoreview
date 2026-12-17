@@ -104,12 +104,13 @@ def gh(*args, stdin=None):
 serve.gh = gh
 assert serve.approve("o/r", 9, "b" * 40)[0] == 409
 assert serve.approve("../x", 9, "zz")[0] == 400
+assert serve.approve("o/r", 9, sha, "x" * 2001)[0] == 400
 pr["state"] = "MERGED"; assert serve.approve("o/r", 9, sha)[0] == 409
 assert posts == []
-pr["state"] = "OPEN"; assert serve.approve("o/r", 9, sha) == (200, "")
-assert posts == [{"commit_id": sha, "event": "APPROVE"}]
+pr["state"] = "OPEN"; assert serve.approve("o/r", 9, sha, " LGTM 'ok' ") == (200, "")
+assert posts == [{"commit_id": sha, "event": "APPROVE", "body": "LGTM 'ok'"}]
 saved = json.loads(serve.events_jsonl().splitlines()[-1])
-assert saved["status"] == "approved" and saved["title"] == pr["title"]
+assert saved["status"] == "approved" and saved["title"] == pr["title"] and saved["message"] == "LGTM 'ok'"
 PY
 check "dashboard approves only the reviewed open commit" 'MYSQL_ARGS="$MYSQL_ARGS" /usr/bin/python3 "$TMP/check.py"'
 

@@ -36,6 +36,8 @@
   button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
   button.sure { background: var(--green-bg); border-color: var(--green); color: var(--green); }
+  .act input { font: inherit; font-size: 12px; width: 240px; max-width: 100%; padding: 5px 9px; border-radius: 7px;
+               border: 1px solid var(--border); background: var(--bg); color: var(--text); }
   .act { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
   .detail .act { justify-content: flex-start; margin-bottom: 10px; }
   .act .err { font-size: 12px; white-space: normal; }
@@ -143,17 +145,29 @@ const prCell = (p) => `<div class="pr"><a class="t" href="${esc(p.url)}" target=
 
 // Approve takes two clicks: the first arms it, the second posts. State lives here
 // because render() rebuilds the rows every poll.
-const acts = new Map(); // key -> { armed, busy, error }
+const acts = new Map(); // key -> { armed, busy, error, message }
 const keyOf = (e) => `${e.repo}#${e.number}@${e.sha}`;
 function approveBtn(e, where) {
   if (!e?.sha || e.status === "reviewing" || e.event === "APPROVE" && e.status !== "dry_run") return "";
   const k = keyOf(e), a = acts.get(k) || {};
   const label = a.busy ? "Approving…" : !a.armed ? "Approve"
     : e.blocking ? `Approve despite ${e.blocking} blocking?` : `Confirm approve ${e.sha.slice(0, 7)}?`;
-  return `<span class="act"><button type="button" class="${a.armed ? "sure" : ""}" data-approve="${esc(k)}" data-where="${where}"
+  const input = a.armed ? `<input type="text" maxlength="2000" placeholder="Message (optional)" aria-label="Approval message (optional)"
+    data-msg="${esc(k)}" data-where="${where}" value="${esc(a.message)}">` : "";
+  return `<span class="act">${input}<button type="button" class="${a.armed ? "sure" : ""}" data-approve="${esc(k)}" data-where="${where}"
     aria-label="${esc(`${label} ${e.repo} #${e.number}`)}" ${a.busy ? "disabled" : ""}>${esc(label)}</button>${a.error ? `<span class="err" role="alert">${esc(a.error)}</span>` : ""}</span>`;
 }
+document.addEventListener("input", (ev) => {
+  const a = acts.get(ev.target.dataset?.msg);
+  if (a) a.message = ev.target.value;
+});
+document.addEventListener("keydown", (ev) => {
+  if (!ev.target.dataset?.msg || ev.isComposing) return;
+  if (ev.key === "Enter") ev.target.parentElement.querySelector("[data-approve]").click();
+  if (ev.key === "Escape") { acts.get(ev.target.dataset.msg).armed = false; render(); }
+});
 document.addEventListener("click", async (ev) => {
+  if (ev.target.closest("[data-msg]")) return;
   const btn = ev.target.closest("[data-approve]"), k = btn?.dataset.approve;
   const wasArmed = k && acts.get(k)?.armed;
   const hadArmed = [...acts.values()].some((a) => a.armed);
@@ -161,17 +175,21 @@ document.addEventListener("click", async (ev) => {
   // Clicked elsewhere: disarm, but only after the click's own effect (expanding a
   // history row) is done, since render() replaces the element being clicked.
   if (!btn) { if (hadArmed) setTimeout(render, 50); return; }
-  if (!wasArmed) { acts.set(k, { armed: true }); return render(); }
+  if (!wasArmed) { 
+    acts.set(k, { armed: true, message: acts.get(k)?.message || "" }); render();
+    return document.querySelector(`[data-msg="${CSS.escape(k)}"][data-where="${btn.dataset.where}"]`)?.focus();
+  }
+  const message = acts.get(k).message;
   const e = latest.find((x) => keyOf(x) === k);
   if (!e) return render();
-  acts.set(k, { busy: true }); render();
+  acts.set(k, { busy: true, message }); render();
   let error = "";
   try {
     const r = await fetch("approve", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ repo: e.repo, number: e.number, sha: e.sha }) });
+      body: JSON.stringify({ repo: e.repo, number: e.number, sha: e.sha, message }) });
     error = await r.text() || (r.ok ? "" : "Approval failed");
   } catch { error = "Dashboard server unreachable. Check the PR before trying again."; }
-  acts.set(k, { error });
+  acts.set(k, { error, message });
   await poll();
 });
 
@@ -184,7 +202,7 @@ function detail(e, newest) {
       <div>${loc}<div class="c">${esc(x.comment)}</div></div></div>`;
   }).join("");
   const link = e.review_url && e.review_url !== "null" ? ` · <a href="${esc(e.review_url)}" target="_blank" rel="noopener">View posted review ↗</a>` : "";
-  return `<div class="detail"><p>${esc(e.summary)}${link}</p>${act}${f}</div>`;
+  return `<div class="detail"><p>${esc(e.summary)}${link}</p>${e.message ? `<p>Your approval message: ${esc(e.message)}</p>` : ""}${act}${f}</div>`;
 }
 
 function render() {
@@ -292,7 +310,7 @@ async function poll() {
     latest = [...last.values()]
       .map((e) => e.status === "reviewing" && !status?.running ? { ...e, status: "failed", error: "Run ended before this review finished." } : e)
       .sort((a, b) => b.time.localeCompare(a.time));
-    render();
+    if (!document.activeElement?.dataset?.msg) render(); // don't rebuild the input mid-typing
   } catch (err) {
     $("state").textContent = "Dashboard server unreachable";
     $("dot").className = "dot";

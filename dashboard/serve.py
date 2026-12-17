@@ -29,11 +29,13 @@ def gh(*args, stdin=None):
     return subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True, timeout=30)
 
 
-def approve(repo, number, sha):
+def approve(repo, number, sha, message=""):
     """Approve exactly the commit shown on the dashboard. Returns (http status, message)."""
     if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and type(number) is int
-            and number > 0 and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)):
+            and number > 0 and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+            and isinstance(message, str) and len(message) <= 2000):
         return 400, "Invalid request"
+    message = message.strip()
     r = gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,state,title,url")
     if r.returncode:
         return 502, r.stderr.strip()[:300] or "Could not read the PR"
@@ -43,11 +45,11 @@ def approve(repo, number, sha):
     if pr["headRefOid"] != sha:
         return 409, "New commits were pushed since this review. Not approved."
     r = gh("api", f"repos/{repo}/pulls/{number}/reviews", "--input", "-",
-           stdin=json.dumps({"commit_id": sha, "event": "APPROVE"}))
+           stdin=json.dumps({"commit_id": sha, "event": "APPROVE", "body": message}))
     if r.returncode:
         return 502, r.stderr.strip()[:300] or "GitHub rejected the approval"
     event = {"time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "status": "approved", "event": "APPROVE", "repo": repo, "number": number, "sha": sha,
+             "status": "approved", "event": "APPROVE", "repo": repo, "number": number, "sha": sha, "message": message,
              "title": pr["title"], "url": pr["url"], "review_url": json.loads(r.stdout).get("html_url")}
     # Hex-encoded like sqlstr() in review.sh, so a PR title can't break out of the SQL.
     sql = f"INSERT INTO events (data) VALUES (CONVERT(UNHEX('{json.dumps(event).encode().hex()}') USING utf8mb4))"
@@ -82,8 +84,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_error(403)
         if self.path == "/approve":
             try:
-                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
-                code, message = approve(body.get("repo"), body.get("number"), body.get("sha"))
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 16384)))
+                code, message = approve(body.get("repo"), body.get("number"), body.get("sha"),
+                                        body.get("message", ""))
             except (ValueError, AttributeError):
                 code, message = 400, "Invalid request"
             except subprocess.TimeoutExpired:

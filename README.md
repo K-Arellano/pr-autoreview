@@ -51,7 +51,8 @@ there, because macOS blocks background services from reading `~/Desktop` and
 now with a timer, the PRs still waiting on you, and a history of reviews. Each history
 row links to the PR and to the posted review; expand it to see the summary and
 every finding. **Approve** (in the waiting list, or inside an expanded history row)
-approves the PR on GitHub as you, after a second confirming click. It refuses if the
+approves the PR on GitHub as you, after a second confirming click, with an optional
+message. It refuses if the
 PR is closed or has commits newer than the ones shown. It reads `status.json` and `events.jsonl` from
 `~/.local/state/pr-autoreview`.
 
