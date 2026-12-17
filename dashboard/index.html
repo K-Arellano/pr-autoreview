@@ -35,6 +35,10 @@
            border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; }
   button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button.sure { background: var(--green-bg); border-color: var(--green); color: var(--green); }
+  .act { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+  .detail .act { justify-content: flex-start; margin-bottom: 10px; }
+  .act .err { font-size: 12px; white-space: normal; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 20px; }
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
   .stat .n { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -128,6 +132,7 @@ function pill(e) {
   if (!e) return `<span class="pill wait">Not yet reviewed</span>`;
   if (e.status === "reviewing") return `<span class="pill run">Reviewing ${elapsed(e.time)}</span>`;
   if (e.status === "failed") return `<span class="pill fail">Failed</span>`;
+  if (e.approvedAt) return `<span class="pill ok">Approved by you</span>`;
   const label = e.blocking ? `${e.blocking} blocking · ${e.non_blocking} nb`
               : e.non_blocking ? `${e.non_blocking} non-blocking` : (e.event === "APPROVE" ? "Approved" : "No issues");
   const cls = e.status === "dry_run" ? "dry" : e.blocking ? "block" : e.non_blocking ? "nb" : "ok";
@@ -136,22 +141,60 @@ function pill(e) {
 const prCell = (p) => `<div class="pr"><a class="t" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
   <span class="r">${esc(p.repo)} #${esc(p.number)}</span></div>`;
 
-function detail(e) {
-  if (e.status === "failed") return `<div class="detail"><p class="err">${esc(e.error)}</p></div>`;
+// Approve takes two clicks: the first arms it, the second posts. State lives here
+// because render() rebuilds the rows every poll.
+const acts = new Map(); // key -> { armed, busy, error }
+const keyOf = (e) => `${e.repo}#${e.number}@${e.sha}`;
+function approveBtn(e, where) {
+  if (!e?.sha || e.status === "reviewing" || e.event === "APPROVE" && e.status !== "dry_run") return "";
+  const k = keyOf(e), a = acts.get(k) || {};
+  const label = a.busy ? "Approving…" : !a.armed ? "Approve"
+    : e.blocking ? `Approve despite ${e.blocking} blocking?` : `Confirm approve ${e.sha.slice(0, 7)}?`;
+  return `<span class="act"><button type="button" class="${a.armed ? "sure" : ""}" data-approve="${esc(k)}" data-where="${where}"
+    aria-label="${esc(`${label} ${e.repo} #${e.number}`)}" ${a.busy ? "disabled" : ""}>${esc(label)}</button>${a.error ? `<span class="err" role="alert">${esc(a.error)}</span>` : ""}</span>`;
+}
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("[data-approve]"), k = btn?.dataset.approve;
+  const wasArmed = k && acts.get(k)?.armed;
+  const hadArmed = [...acts.values()].some((a) => a.armed);
+  for (const a of acts.values()) a.armed = false;
+  // Clicked elsewhere: disarm, but only after the click's own effect (expanding a
+  // history row) is done, since render() replaces the element being clicked.
+  if (!btn) { if (hadArmed) setTimeout(render, 50); return; }
+  if (!wasArmed) { acts.set(k, { armed: true }); return render(); }
+  const e = latest.find((x) => keyOf(x) === k);
+  if (!e) return render();
+  acts.set(k, { busy: true }); render();
+  let error = "";
+  try {
+    const r = await fetch("approve", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: e.repo, number: e.number, sha: e.sha }) });
+    error = await r.text() || (r.ok ? "" : "Approval failed");
+  } catch { error = "Dashboard server unreachable. Check the PR before trying again."; }
+  acts.set(k, { error });
+  await poll();
+});
+
+function detail(e, newest) {
+  const act = newest ? approveBtn(e, "history") : "";
+  if (e.status === "failed") return `<div class="detail"><p class="err">${esc(e.error)}</p>${act}</div>`;
   const f = (e.findings || []).map((x) => {
     const loc = x.path ? `<a href="${esc(e.url)}/files" target="_blank" rel="noopener"><code>${esc(x.path)}${x.line ? ":" + x.line : ""}</code></a>` : "<code>general</code>";
     return `<div class="finding"><span class="sev ${x.severity === "blocking" ? "b" : "n"}">${x.severity === "blocking" ? "BLOCKING" : "NON-BLOCKING"}</span>
       <div>${loc}<div class="c">${esc(x.comment)}</div></div></div>`;
   }).join("");
   const link = e.review_url && e.review_url !== "null" ? ` · <a href="${esc(e.review_url)}" target="_blank" rel="noopener">View posted review ↗</a>` : "";
-  return `<div class="detail"><p>${esc(e.summary)}${link}</p>${f}</div>`;
+  return `<div class="detail"><p>${esc(e.summary)}${link}</p>${act}${f}</div>`;
 }
 
 function render() {
   const running = latest.filter((e) => e.status === "reviewing");
   const done = latest.filter((e) => e.status !== "reviewing");
-  const byPr = new Map(latest.map((e) => [`${e.repo}#${e.number}`, e]));
-  const queue = status?.queue || [];
+  const byPr = new Map();
+  for (const e of latest) if (!byPr.has(`${e.repo}#${e.number}`)) byPr.set(`${e.repo}#${e.number}`, e); // newest first
+  // The queue file is only rewritten by a run, so hide PRs approved here since then.
+  const queue = (status?.queue || []).filter((p) => !(byPr.get(`${p.repo}#${p.number}`)?.approvedAt > status.updated));
+  const focused = document.activeElement?.dataset?.approve, where = document.activeElement?.dataset?.where;
   const posted = done.filter((e) => e.status === "posted");
 
   $("dry").hidden = !status?.dry_run;
@@ -175,14 +218,15 @@ function render() {
 
   $("queue").innerHTML = queue.length ? queue.map((p) => {
     const e = byPr.get(`${p.repo}#${p.number}`);
-    return `<div class="row"><div class="line">${pill(e)}${prCell(p)}<span class="meta">${e ? ago(e.time) : ""}</span></div></div>`;
+    return `<div class="row"><div class="line">${pill(e)}${prCell(p)}<span class="act"><span class="meta">${e ? ago(e.time) : ""}</span>${approveBtn(e, "queue")}</span></div></div>`;
   }).join("") : `<div class="empty">No PRs are waiting on your review.</div>`;
 
   $("history").innerHTML = done.length ? done.map((e) => {
     const k = `${e.repo}#${e.number}@${e.sha}`;
     return `<details class="row" data-k="${esc(k)}" ${open.has(k) ? "open" : ""}>
-      <summary>${pill(e)}${prCell(e)}<span class="meta">${ago(e.time)}</span></summary>${detail(e)}</details>`;
+      <summary>${pill(e)}${prCell(e)}<span class="meta">${ago(e.time)}</span></summary>${detail(e, byPr.get(`${e.repo}#${e.number}`) === e)}</details>`;
   }).join("") : `<div class="empty">No reviews yet.</div>`;
+  if (focused) document.querySelector(`[data-approve="${CSS.escape(focused)}"][data-where="${where}"]`)?.focus();
 }
 
 // Stats over every posted review, from the full event log (reviews[] is filled in poll()).
@@ -236,6 +280,8 @@ async function poll() {
       if (!line.trim()) continue;
       try {
         const e = JSON.parse(line), k = `${e.repo}#${e.number}@${e.sha}`;
+        // Approved by hand here: keep the review's findings, just flip its outcome.
+        if (e.status === "approved") { last.set(k, { ...last.get(k), ...e, status: "posted", approvedAt: e.time }); continue; }
         last.set(k, e);
         if (e.status === "reviewing") started.set(k, e.time);
         if (e.status === "posted") posted.push({ ...e, seconds: started.has(k) ? (new Date(e.time) - new Date(started.get(k))) / 1000 : null });

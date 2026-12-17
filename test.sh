@@ -87,4 +87,30 @@ check "re-request on same commit posts nothing" '[ ! -e "$TMP/unexpected" ] && g
 check "re-request notifies exactly once" '[ "$(wc -l <"$TMP/notified" | tr -d " ")" = 1 ]'
 check "PR settings are never loaded" 'grep -q -- "--setting-sources user" "$ROOT/review.sh"'
 
+# Dashboard approve: only the exact open commit, saved without losing the title.
+sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/dashboard/serve.py" >"$TMP/serve.py"
+cat >"$TMP/check.py" <<'PY'
+import json, os, sys
+from types import SimpleNamespace as R
+sys.path.insert(0, os.environ["TMP"])
+import serve
+sha, posts = "a" * 40, []
+pr = {"headRefOid": sha, "state": "OPEN", "title": "x'); DROP TABLE events; -- ✅", "url": "u"}
+def gh(*args, stdin=None):
+    if args[0] == "pr":
+        return R(returncode=0, stdout=json.dumps(pr), stderr="")
+    posts.append(json.loads(stdin))
+    return R(returncode=0, stdout='{"html_url":"r"}', stderr="")
+serve.gh = gh
+assert serve.approve("o/r", 9, "b" * 40)[0] == 409
+assert serve.approve("../x", 9, "zz")[0] == 400
+pr["state"] = "MERGED"; assert serve.approve("o/r", 9, sha)[0] == 409
+assert posts == []
+pr["state"] = "OPEN"; assert serve.approve("o/r", 9, sha) == (200, "")
+assert posts == [{"commit_id": sha, "event": "APPROVE"}]
+saved = json.loads(serve.events_jsonl().splitlines()[-1])
+assert saved["status"] == "approved" and saved["title"] == pr["title"]
+PY
+check "dashboard approves only the reviewed open commit" 'MYSQL_ARGS="$MYSQL_ARGS" /usr/bin/python3 "$TMP/check.py"'
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

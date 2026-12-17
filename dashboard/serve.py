@@ -1,7 +1,10 @@
 """Serve the dashboard page and the reviewer's state files on localhost only."""
+import datetime
 import http.server
+import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 
@@ -20,6 +23,39 @@ def events_jsonl():
     """Every event as one JSON line, oldest first, the format index.html reads."""
     return subprocess.run([*MYSQL, "-e", "SELECT data FROM events ORDER BY id"],
                           capture_output=True, check=True).stdout
+
+
+def gh(*args, stdin=None):
+    return subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True, timeout=30)
+
+
+def approve(repo, number, sha):
+    """Approve exactly the commit shown on the dashboard. Returns (http status, message)."""
+    if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and type(number) is int
+            and number > 0 and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)):
+        return 400, "Invalid request"
+    r = gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,state,title,url")
+    if r.returncode:
+        return 502, r.stderr.strip()[:300] or "Could not read the PR"
+    pr = json.loads(r.stdout)
+    if pr["state"] != "OPEN":
+        return 409, f"This PR is already {pr['state'].lower()}"
+    if pr["headRefOid"] != sha:
+        return 409, "New commits were pushed since this review. Not approved."
+    r = gh("api", f"repos/{repo}/pulls/{number}/reviews", "--input", "-",
+           stdin=json.dumps({"commit_id": sha, "event": "APPROVE"}))
+    if r.returncode:
+        return 502, r.stderr.strip()[:300] or "GitHub rejected the approval"
+    event = {"time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "status": "approved", "event": "APPROVE", "repo": repo, "number": number, "sha": sha,
+             "title": pr["title"], "url": pr["url"], "review_url": json.loads(r.stdout).get("html_url")}
+    # Hex-encoded like sqlstr() in review.sh, so a PR title can't break out of the SQL.
+    sql = f"INSERT INTO events (data) VALUES (CONVERT(UNHEX('{json.dumps(event).encode().hex()}') USING utf8mb4))"
+    r = subprocess.run([*MYSQL, "-e", sql], capture_output=True, text=True)
+    if r.returncode:
+        print(f"mysql failed: {r.stderr[:300]}", flush=True)
+        return 200, "Approved on GitHub, but not saved to the dashboard history"
+    return 200, ""
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -42,8 +78,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         # Only accept same-origin requests so other sites can't trigger runs.
         origin = self.headers.get("Origin", "")
-        if self.path != "/run" or origin not in (f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"):
+        if self.path not in ("/run", "/approve") or origin not in (f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"):
             return self.send_error(403)
+        if self.path == "/approve":
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
+                code, message = approve(body.get("repo"), body.get("number"), body.get("sha"))
+            except (ValueError, AttributeError):
+                code, message = 400, "Invalid request"
+            except subprocess.TimeoutExpired:
+                code, message = 504, "GitHub timed out. Check the PR before trying again."
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(message.encode())
+            return
         uid = os.getuid()
         ok = subprocess.run(["launchctl", "kickstart", f"gui/{uid}/local.pr-autoreview"]).returncode == 0
         self.send_response(204 if ok else 500)
