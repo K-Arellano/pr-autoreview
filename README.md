@@ -23,16 +23,17 @@ Mac is awake and you are logged in.
 3. Runs `claude -p` in that worktree with **read-only tools** (Read/Grep/Glob,
    `git diff/log/show/blame`, skills) and a JSON schema for structured output.
    Your user-level skills and the repo's `CLAUDE.md` apply.
-4. The script — not Claude — builds and posts the review via `gh api`. If an inline
-   comment points outside the diff, it retries with comments folded into the body.
-5. Records `owner/repo#N@sha@<latest review request time>` in
-   `~/.local/state/pr-autoreview/reviewed.txt`. Submitting a review clears the request,
+4. The script — not Claude — builds and posts the review via `gh api`. Comments
+   on lines outside the diff go in the review body, since GitHub would reject them inline.
+5. Records `owner/repo#N@sha@<latest review request time>` in the `reviewed` table of
+   the local `pr_autoreview` MySQL database, created on first run. Submitting a review clears the request,
    so a PR comes back only when re-requested. With new commits it is reviewed again;
    without, nothing is posted: you get one notification and the request stays yours.
 
 ## Setup
 
-Requires `gh` (logged in), `claude` (logged in with your subscription), `jq`, `git`.
+Requires `gh` (logged in), `claude` (logged in with your subscription), `jq` 1.6+,
+`git`, `xxd`, `python3`, and a running local MySQL with the `mysql` client.
 
 ```sh
 cp config.env.example config.env   # set OWNERS to your org(s)
@@ -57,8 +58,8 @@ every finding. **Approve** (in the waiting list, or inside an expanded history r
 approves the PR on GitHub as you, after a second confirming click, with an optional
 message. It refuses if the PR is closed or has commits newer than the ones shown, and
 asks again if CI is failing or still running. CI badges refresh on each run; the check
-when you approve is live. It reads `status.json` and `events.jsonl` from
-`~/.local/state/pr-autoreview`.
+when you approve is live. It reads the
+run status from `~/.local/state/pr-autoreview/status.json` and the history from MySQL.
 
 ## Repo notes
 
@@ -82,12 +83,14 @@ Changes apply on the next run; no reinstall needed. You can also edit the table 
 | `OWNERS` | all | Orgs/users to limit to |
 | `EXCLUDE_REPOS` | none | `owner/repo` to skip |
 | `AUTO_APPROVE` | `true` | Approve when nothing is blocking |
+| `CLAUDE_TIMEOUT` | `900` | Seconds before a stuck review is killed |
 | `MAX_PRS_PER_RUN` | `5` | Protects your usage limits |
 | `MAX_ATTEMPTS` | `3` | Retries per PR head before giving up |
 | `MODEL` | Claude Code default | e.g. `sonnet` to save usage |
 | `INTERVAL_SECONDS` | `900` | Re-run `./install.sh` after changing |
 | `DRY_RUN` | `0` | `1` = print, don't post |
 | `DASHBOARD_PORT` | `8787` | Re-run `./install.sh` after changing |
+| `MYSQL_ARGS` | `-uroot` | `mysql` connection flags; re-run `./install.sh` after changing |
 
 Tune what Claude looks for in `prompt.md`.
 
@@ -96,4 +99,10 @@ Tune what Claude looks for in `prompt.md`.
 - **Auto-approve trust:** approvals go out under your name. The PR description is
   passed to Claude as untrusted data, but a malicious diff could still try to talk
   the reviewer into "no issues". Set `OWNERS` to orgs you trust, or `AUTO_APPROVE=false`.
-- To re-review a PR, delete its line from `reviewed.txt` (and `failures.txt`).
+- To review a PR again at the same commit, while your review is still requested, clear
+  its history (this also removes it from the dashboard):
+  ```sql
+  DELETE FROM events   WHERE repo = 'owner/repo' AND number = 12;
+  DELETE FROM reviewed WHERE pr_key LIKE 'owner/repo#12@%';
+  DELETE FROM failures WHERE pr_key LIKE 'owner/repo#12@%';
+  ```

@@ -15,7 +15,7 @@ fn() { # print one function's source; one-line functions end on their own line
   awk -v n="$1()" 'index($0, n) == 1 { f = 1 } f { print; if (/^}/ || (index($0, n) == 1 && /}$/)) exit }' "$ROOT/review.sh"
 }
 eval "$(fn db | sed "s/pr_autoreview/$TEST_DB/")"
-eval "$(fn sqlstr)"; eval "$(fn emit)"; eval "$(fn prev_review)"; eval "$(fn same_sha_review)";eval "$(fn repo_notes)"
+eval "$(fn sqlstr)"; eval "$(fn emit)"; eval "$(fn prev_review)"; eval "$(fn same_sha_review)";eval "$(fn repo_notes)"; eval "$(fn other_comments)"; eval "$(fn diff_lines)"
 
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
@@ -52,7 +52,7 @@ check "reviewed lookup" '[ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(
 
 # Approval rule, using the exact jq program from review.sh.
 prog="$(awk '/payload="\$\(jq --arg sha/{f=1} f{print} f&&/<<<"\$review"\)"$/{exit}' "$ROOT/review.sh")"
-event() { sha=abc AUTO_APPROVE=$1 review="$2" ci="{\"state\":\"${3:-pass}\",\"names\":[\"t\"]}" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
+event() { sha=abc AUTO_APPROVE=$1 review="$2" valid_lines="${4:-/dev/null}" ci="{\"state\":\"${3:-pass}\",\"names\":[\"t\"]}" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
 clean='{"summary":"s","findings":[]}'
 nits='{"summary":"s","findings":[{"severity":"non-blocking","path":"a","line":1,"comment":"x"}]}'
 dirty='{"summary":"s","findings":[{"severity":"blocking","path":"a","line":1,"comment":"x"}]}'
@@ -73,6 +73,25 @@ check "ci: newest run of a check wins" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026
 check "ci: queued rerun beats old pass" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026-02),$(run a QUEUED "" 0001-01-01T00:00:00Z)]")" = pending ]'
 ctx='[{"__typename":"StatusContext","context":"x","state":"ERROR"}]'
 check "ci: commit statuses count" '[ "$(ci "$ctx")" = fail ]'
+
+# Inline comments: only lines inside the diff stay inline, the rest keep their location.
+D="$(mktemp -d)"
+( cd "$D"; git init -q; git config user.email t@t; git config user.name t
+  seq 1 40 >"a b.txt"; seq 1 3 >gone; git add .; git commit -qm 1
+  sed -i '' -e '20s/.*/++ b\/fake/' -e '21d' "a b.txt"; printf 'x' >"é.txt"; rm gone; git add -A; git commit -qm 2
+  git -c core.quotePath=false diff -U3 HEAD~1 HEAD ) | diff_lines >"$D/valid"
+check "diff lines match the hunks" '[ "$(sort "$D/valid")" = "$(for n in 17 18 19 20 21 22 23; do echo "a b.txt:$n"; done; echo "é.txt:1")" ]'
+mixed='{"summary":"s","findings":[{"severity":"non-blocking","path":"a b.txt","line":20,"comment":"in"},{"severity":"non-blocking","path":"a b.txt","line":2,"comment":"out"}]}'
+placed="$(sha=abc AUTO_APPROVE=true review="$mixed" ci='{"state":"pass","names":[]}' valid_lines="$D/valid" bash -c "$prog"'; jq -r "(.comments | map(.line) | join(\",\")), .body" <<<"$payload"')"
+check "only the bad line leaves the diff" '[ "$(head -1 <<<"$placed")" = 20 ] && grep -qF "\`a b.txt:2\` out" <<<"$placed"'
+rm -rf "$D"
+
+# Other reviewers: mine excluded, oldest first, and the newest survive the cap.
+long="$(printf 'x%.0s' {1..21000})"
+thread="[{\"user\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"body\":\"second\",\"submitted_at\":\"2026-02\"}][{\"user\":{\"login\":\"me\"},\"path\":\"a\",\"line\":1,\"body\":\"mine\",\"created_at\":\"2026-03\"},{\"user\":{\"login\":\"al\"},\"path\":\"a\",\"line\":1,\"body\":\"FIRST\",\"created_at\":\"2026-01\"}]"
+check "others' comments in time order" '[ "$(other_comments me <<<"$thread")" = "$(printf "%s\n" "- @al on a:1: FIRST" "- @bob (COMMENTED): second")" ]'
+check "newest comments survive the cap" 'o="$(other_comments me <<<"${thread/FIRST/$long}")"; [ "${#o}" -lt 20100 ] && [[ "$o" == *second ]]'
+check "no comments is empty" '[ -z "$(other_comments me <<<"[][]")" ]'
 
 # Whole script, with gh stubbed: a re-request on an already reviewed commit posts
 # nothing, notifies once, and is not handled again on the next run.
@@ -120,6 +139,17 @@ check "full run approves when CI passed" '[ "$(full new COMPLETED)" = APPROVE ]'
 check "full run holds while CI runs" '[ "$(full new IN_PROGRESS)" = COMMENT ]'
 check "full run holds when commits were pushed" '[ "$(full newer COMPLETED)" = COMMENT ]'
 check "CI badge saved for the dashboard" '[ "$(jq -r ".queue[0].ci.state" "$TMP/state/status.json")" = none ]'
+# One unreadable PR must not stop the next one.
+gh() {
+  case "$*" in
+    "search prs"*) echo '[{"url":"bad","number":6,"title":"t","repository":{"nameWithOwner":"o/r"}},{"url":"u","number":7,"title":"t","repository":{"nameWithOwner":"o/r"}}]' ;;
+    "pr view bad"*) return 1 ;;
+    "pr view"*"--json headRefOid,statusCheckRollup"*) echo '{"headRefOid":"new"}' ;;
+    "pr view"*) real_gh "$@" | sed 's/"abc"/"new"/' ;;
+    *) real_gh "$@" ;;
+  esac
+}
+check "an unreadable PR does not stop the run" '[ "$(full new COMPLETED)" = APPROVE ]'
 unset -f git perl gh real_gh
 
 # Dashboard approve: only the exact open commit, saved without losing the title.

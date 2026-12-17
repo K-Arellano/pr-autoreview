@@ -59,6 +59,34 @@ repo_notes() { # repo_notes <repo>
   db <<<"SELECT note FROM repo_notes WHERE repo = $(sqlstr "$1") ORDER BY id" | sed 's/^/- /'
 }
 
+# Reviews and inline comments JSON on stdin -> everyone else's, as a list, oldest first.
+# ponytail: hard cap keeps huge threads from crowding out the diff; the newest survive.
+other_comments() { # other_comments <my login>
+  jq -rs --arg me "$1" '
+    (add // []) | map(select(.user.login != $me and (.body // "") != ""))
+    | sort_by(.submitted_at // .created_at)
+    | map("- @\(.user.login) " + (if .path then "on \(.path):\(.line // .original_line)" else "(\(.state))" end) + ": \(.body)")
+    | join("\n") | if length > 20000 then "(older comments cut)\n" + .[-20000:] else . end'
+}
+
+# Diff on stdin -> "path:line" for every new-side line GitHub accepts a comment on.
+diff_lines() {
+  awk '
+    old > 0 || new > 0 {
+      c = substr($0, 1, 1)
+      if (c == "-") old--
+      else if (c == "+") { print path ":" line++; new-- }
+      else if (c != "\\") { print path ":" line++; old--; new-- }
+      next
+    }
+    /^\+\+\+ / { path = substr($0, 7); sub(/\t$/, "", path) }
+    /^@@ / {
+      n = split($2, a, ","); old = n > 1 ? a[2] : 1
+      n = split($3, b, ","); new = n > 1 ? b[2] : 1
+      line = substr(b[1], 2) + 0
+    }'
+}
+
 # macOS notification. Text goes in as argv, never into the AppleScript source,
 # so a PR title can't inject script.
 notify() { # notify <title> <message>
@@ -122,7 +150,9 @@ while read -r pr <&3; do
   sha=""
   [[ " $EXCLUDE_REPOS " == *" $repo "* ]] && continue
 
-  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,statusCheckRollup)"
+  # A GitHub hiccup on one PR skips it until the next run; the others still go ahead.
+  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,statusCheckRollup)" ||
+    { log "could not read $url; skipping it this run"; continue; }
   prs="$(jq --arg u "$url" --argjson ci "$(jq -c -f "$ROOT/ci.jq" <<<"$meta")" \
     'map(if .url == $u then .ci = $ci else . end)' <<<"$prs")"
   write_status true "$prs"
@@ -132,7 +162,7 @@ while read -r pr <&3; do
   # re-request triggers a new review even when no commits were pushed.
   requested_at="$(gh api "repos/$repo/issues/$num/timeline" --paginate --jq \
     ".[] | select(.event == \"review_requested\" and (.requested_reviewer.login == \"$me\" or .requested_team != null)) | .created_at" \
-    | tail -1)"
+    | tail -1)" || { log "could not read the timeline of $url; skipping it this run"; continue; }
   key="$repo#$num@$sha@${requested_at:-unknown}"
 
   [ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(sqlstr "$key")")" ] && continue
@@ -172,13 +202,8 @@ while read -r pr <&3; do
     notes="$(repo_notes "$repo")"
     previous="$(prev_review "$repo" "$num")"
     # Other people's reviews and inline comments, so Claude doesn't repeat them.
-    others="$( {
-      gh api "repos/$repo/pulls/$num/reviews" --paginate |
-        jq -r --arg me "$me" '.[] | select(.user.login != $me and .body != "") | "- @\(.user.login) (\(.state)): \(.body)"'
-      gh api "repos/$repo/pulls/$num/comments" --paginate |
-        jq -r --arg me "$me" '.[] | select(.user.login != $me) | "- @\(.user.login) on \(.path):\(.line // .original_line): \(.body)"'
-    } )"
-    others="${others:0:20000}"   # ponytail: hard cap keeps huge threads from crowding out the diff
+    others="$( { gh api "repos/$repo/pulls/$num/reviews" --paginate &&
+      gh api "repos/$repo/pulls/$num/comments" --paginate; } | other_comments "$me")"
 
     prompt="$(cat "$ROOT/prompt.md")
 
@@ -266,13 +291,21 @@ $others
       ci='{"state":"unknown","names":[]}'
     fi
 
-    payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" --argjson ci "$ci" '
+    # GitHub rejects the whole review if one comment is outside the diff, so those go
+    # in the body. An empty list (git failed) leaves it to the retry below.
+    valid_lines="$STATE_DIR/valid-lines"
+    git -C "$WT" -c core.quotePath=false diff --no-color --no-ext-diff -U3 \
+      --src-prefix=a/ --dst-prefix=b/ "origin/$base...HEAD" | diff_lines >"$valid_lines" || : >"$valid_lines"
+
+    payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" --argjson ci "$ci" --rawfile valid "$valid_lines" '
       def tag: if .severity == "blocking" then "🔴 **Blocking**" else "🟡 **Non-blocking**" end;
       (.findings // []) as $f
       | ($f | map(select(.severity == "blocking")) | length) as $b
       | ($f | length - $b) as $nb
-      | ($f | map(select(.path != "" and .line > 0))) as $inline
-      | ($f | map(select(.path == "" or .line <= 0))) as $general
+      | ($valid | split("\n") | map({key: ., value: true}) | from_entries) as $ok
+      | ($f | map(. + {inline: (.path != "" and .line > 0 and ($valid == "" or $ok["\(.path):\(.line)"] == true))})) as $placed
+      | ($placed | map(select(.inline))) as $inline
+      | ($placed | map(select(.inline | not))) as $general
       | ($ci.names | if length > 0 then " (" + (map("`\(.)`") | join(", ")) + ")" else "" end) as $checks
       | (if $ci.state == "fail" then "CI is failing\($checks)"
            elif $ci.state == "pending" then "CI is still running\($checks)"
@@ -292,7 +325,7 @@ $others
                else "" end),
             "",
             .summary,
-            (if ($general | length) > 0 then "\n**General**\n" + ($general | map("- \(tag) \(.comment)") | join("\n")) else empty end)
+            (if ($general | length) > 0 then "\n**General**\n" + ($general | map("- \(tag) \(if .path == "" then "" else "`\(.path)\(if .line > 0 then ":\(.line)" else "" end)` " end)\(.comment)") | join("\n")) else empty end)
           ] | join("\n")),
           comments: ($inline | map({path, line, side: "RIGHT", body: "\(tag) \(.comment)"}))
         }' <<<"$review")"
@@ -308,7 +341,7 @@ $others
     fi
 
     if ! resp="$(gh api "repos/$repo/pulls/$num/reviews" --input - <<<"$payload" 2>"$STATE_DIR/last-error")"; then
-      # Usually a comment anchored to a line outside the diff: fold them into the body.
+      # GitHub still refused an inline comment: fold them all into the body.
       log "inline post failed ($(head -c 200 "$STATE_DIR/last-error")); retrying without inline comments"
       payload="$(jq '.body += (if (.comments | length) > 0
                     then "\n\n**Comments**\n" + (.comments | map("- `\(.path):\(.line)` \(.body)") | join("\n"))
