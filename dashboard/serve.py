@@ -11,6 +11,7 @@ import subprocess
 HERE = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path(os.environ.get("STATE_DIR", pathlib.Path.home() / ".local/state/pr-autoreview"))
 PORT = int(os.environ.get("DASHBOARD_PORT", "8787"))
+CI_JQ = (HERE.parent / "ci.jq").read_text()
 FILES = {
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
     "/status.json": (STATE / "status.json", "application/json"),
@@ -29,14 +30,19 @@ def gh(*args, stdin=None):
     return subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True, timeout=30)
 
 
-def approve(repo, number, sha, message=""):
-    """Approve exactly the commit shown on the dashboard. Returns (http status, message)."""
+def approve(repo, number, sha, message="", accepted_ci=None):
+    """Approve exactly the commit shown on the dashboard. Returns (http status, message).
+
+    412 means CI is failing or running; its message starts with the state, and sending
+    that state back as accepted_ci approves anyway (but not if CI got worse since).
+    """
     if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and type(number) is int
             and number > 0 and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
             and isinstance(message, str) and len(message) <= 2000):
         return 400, "Invalid request"
     message = message.strip()
-    r = gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,state,title,url")
+    r = gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,state,title,url,statusCheckRollup",
+           "--jq", "{headRefOid, state, title, url, ci: (" + CI_JQ + "\n)}")
     if r.returncode:
         return 502, r.stderr.strip()[:300] or "Could not read the PR"
     pr = json.loads(r.stdout)
@@ -44,6 +50,9 @@ def approve(repo, number, sha, message=""):
         return 409, f"This PR is already {pr['state'].lower()}"
     if pr["headRefOid"] != sha:
         return 409, "New commits were pushed since this review. Not approved."
+    ci = pr["ci"]["state"]
+    if ci in ("fail", "pending") and accepted_ci != ci:
+        return 412, f"{ci}|CI {'failing' if ci == 'fail' else 'still running'}: {', '.join(pr['ci']['names'])}"
     r = gh("api", f"repos/{repo}/pulls/{number}/reviews", "--input", "-",
            stdin=json.dumps({"commit_id": sha, "event": "APPROVE", "body": message}))
     if r.returncode:
@@ -86,7 +95,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 16384)))
                 code, message = approve(body.get("repo"), body.get("number"), body.get("sha"),
-                                        body.get("message", ""))
+                                        body.get("message", ""), body.get("accepted_ci"))
             except (ValueError, AttributeError):
                 code, message = 400, "Invalid request"
             except subprocess.TimeoutExpired:

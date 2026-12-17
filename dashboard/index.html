@@ -140,22 +140,29 @@ function pill(e) {
   const cls = e.status === "dry_run" ? "dry" : e.blocking ? "block" : e.non_blocking ? "nb" : "ok";
   return `<span class="pill ${cls}">${e.status === "dry_run" ? "Dry run · " : ""}${label}</span>`;
 }
+function ciBadge(ci) {
+  const b = { pass: ["ok", "CI passed"], fail: ["fail", "CI failing"], pending: ["run", "CI running"], none: ["wait", "No CI"] }[ci?.state];
+  return b ? `<span class="pill ${b[0]}" title="${esc(ci.names.join(", "))}">${b[1]}</span>` : "";
+}
 const prCell = (p) => `<div class="pr"><a class="t" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
   <span class="r">${esc(p.repo)} #${esc(p.number)}</span></div>`;
 
 // Approve takes two clicks: the first arms it, the second posts. State lives here
 // because render() rebuilds the rows every poll.
-const acts = new Map(); // key -> { armed, busy, error, message }
+const acts = new Map(); // key -> { armed, busy, error, message, ci } (ci: the CI state you were warned about)
 const keyOf = (e) => `${e.repo}#${e.number}@${e.sha}`;
 function approveBtn(e, where) {
   if (!e?.sha || e.status === "reviewing" || e.event === "APPROVE" && e.status !== "dry_run") return "";
   const k = keyOf(e), a = acts.get(k) || {};
   const label = a.busy ? "Approving…" : !a.armed ? "Approve"
-    : e.blocking ? `Approve despite ${e.blocking} blocking?` : `Confirm approve ${e.sha.slice(0, 7)}?`;
+    : a.ci ? "Approve anyway" : e.blocking ? `Approve despite ${e.blocking} blocking?` : `Confirm approve ${e.sha.slice(0, 7)}?`;
   const input = a.armed ? `<input type="text" maxlength="2000" placeholder="Message (optional)" aria-label="Approval message (optional)"
     data-msg="${esc(k)}" data-where="${where}" value="${esc(a.message)}">` : "";
   return `<span class="act">${input}<button type="button" class="${a.armed ? "sure" : ""}" data-approve="${esc(k)}" data-where="${where}"
     aria-label="${esc(`${label} ${e.repo} #${e.number}`)}" ${a.busy ? "disabled" : ""}>${esc(label)}</button>${a.error ? `<span class="err" role="alert">${esc(a.error)}</span>` : ""}</span>`;
+}
+function disarm() {
+  for (const a of acts.values()) { a.armed = false; if (a.ci) a.ci = a.error = ""; }
 }
 document.addEventListener("input", (ev) => {
   const a = acts.get(ev.target.dataset?.msg);
@@ -164,14 +171,14 @@ document.addEventListener("input", (ev) => {
 document.addEventListener("keydown", (ev) => {
   if (!ev.target.dataset?.msg || ev.isComposing) return;
   if (ev.key === "Enter") ev.target.parentElement.querySelector("[data-approve]").click();
-  if (ev.key === "Escape") { acts.get(ev.target.dataset.msg).armed = false; render(); }
+  if (ev.key === "Escape") { disarm(); render(); }
 });
 document.addEventListener("click", async (ev) => {
   if (ev.target.closest("[data-msg]")) return;
   const btn = ev.target.closest("[data-approve]"), k = btn?.dataset.approve;
-  const wasArmed = k && acts.get(k)?.armed;
+  const { armed: wasArmed, ci: accepted_ci } = acts.get(k) || {};
   const hadArmed = [...acts.values()].some((a) => a.armed);
-  for (const a of acts.values()) a.armed = false;
+  disarm();
   // Clicked elsewhere: disarm, but only after the click's own effect (expanding a
   // history row) is done, since render() replaces the element being clicked.
   if (!btn) { if (hadArmed) setTimeout(render, 50); return; }
@@ -183,13 +190,14 @@ document.addEventListener("click", async (ev) => {
   const e = latest.find((x) => keyOf(x) === k);
   if (!e) return render();
   acts.set(k, { busy: true, message }); render();
-  let error = "";
+  let error = "", ci = "";
   try {
     const r = await fetch("approve", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ repo: e.repo, number: e.number, sha: e.sha, message }) });
+      body: JSON.stringify({ repo: e.repo, number: e.number, sha: e.sha, message, accepted_ci }) });
     error = await r.text() || (r.ok ? "" : "Approval failed");
+    if (r.status === 412) [ci, error] = error.split(/\|(.*)/s);
   } catch { error = "Dashboard server unreachable. Check the PR before trying again."; }
-  acts.set(k, { error, message });
+  acts.set(k, { error, message, ci, armed: !!ci });
   await poll();
 });
 
@@ -236,7 +244,7 @@ function render() {
 
   $("queue").innerHTML = queue.length ? queue.map((p) => {
     const e = byPr.get(`${p.repo}#${p.number}`);
-    return `<div class="row"><div class="line">${pill(e)}${prCell(p)}<span class="act"><span class="meta">${e ? ago(e.time) : ""}</span>${approveBtn(e, "queue")}</span></div></div>`;
+    return `<div class="row"><div class="line">${pill(e)}${prCell(p)}<span class="act">${ciBadge(p.ci)}<span class="meta">${e ? ago(e.time) : ""}</span>${approveBtn(e, "queue")}</span></div></div>`;
   }).join("") : `<div class="empty">No PRs are waiting on your review.</div>`;
 
   $("history").innerHTML = done.length ? done.map((e) => {

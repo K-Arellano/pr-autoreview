@@ -52,7 +52,7 @@ check "reviewed lookup" '[ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(
 
 # Approval rule, using the exact jq program from review.sh.
 prog="$(awk '/payload="\$\(jq --arg sha/{f=1} f{print} f&&/<<<"\$review"\)"$/{exit}' "$ROOT/review.sh")"
-event() { sha=abc AUTO_APPROVE=$1 lines=$2 APPROVE_MAX_LINES=300 review="$3" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
+event() { sha=abc AUTO_APPROVE=$1 lines=$2 APPROVE_MAX_LINES=300 review="$3" ci="{\"state\":\"${4:-pass}\",\"names\":[\"t\"]}" bash -c "$prog"'; jq -r .event <<<"$payload"'; }
 clean='{"summary":"s","findings":[]}'
 nits='{"summary":"s","findings":[{"severity":"non-blocking","path":"a","line":1,"comment":"x"}]}'
 dirty='{"summary":"s","findings":[{"severity":"blocking","path":"a","line":1,"comment":"x"}]}'
@@ -61,6 +61,19 @@ check "large clean PR only commented" '[ "$(event true 301 "$clean")" = COMMENT 
 check "AUTO_APPROVE=false never approves" '[ "$(event false 10 "$clean")" = COMMENT ]'
 check "blocking findings never approved" '[ "$(event true 10 "$dirty")" = COMMENT ]'
 check "non-blocking only is approved" '[ "$(event true 10 "$nits")" = APPROVE ]'
+check "passing or no CI can be approved" '[ "$(event true 10 "$clean" pass)$(event true 10 "$clean" none)" = APPROVEAPPROVE ]'
+for s in fail pending moved unknown; do
+  check "CI $s is not approved" '[ "$(event true 10 "$clean" $s)" = COMMENT ]'
+done
+ci() { jq -r -f "$ROOT/ci.jq" <<<"{\"statusCheckRollup\":$1}" | jq -r .state; }
+run() { echo "{\"__typename\":\"CheckRun\",\"name\":\"$1\",\"workflowName\":\"w\",\"status\":\"$2\",\"conclusion\":\"$3\",\"startedAt\":\"$4\"}"; }
+check "ci: none" '[ "$(ci null)$(ci "[]")" = nonenone ]'
+check "ci: one failure fails" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026),$(run b COMPLETED FAILURE 2026),$(run c QUEUED "" "")]")" = fail ]'
+check "ci: running is pending" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026),$(run b IN_PROGRESS "" 2026)]")" = pending ]'
+check "ci: newest run of a check wins" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026-02),$(run a COMPLETED CANCELLED 2026-01)]")" = pass ]'
+check "ci: queued rerun beats old pass" '[ "$(ci "[$(run a COMPLETED SUCCESS 2026-02),$(run a QUEUED "" 0001-01-01T00:00:00Z)]")" = pending ]'
+ctx='[{"__typename":"StatusContext","context":"x","state":"ERROR"}]'
+check "ci: commit statuses count" '[ "$(ci "$ctx")" = fail ]'
 check "large non-blocking only is commented" '[ "$(event true 301 "$nits")" = COMMENT ]'
 
 # Whole script, with gh stubbed: a re-request on an already reviewed commit posts
@@ -68,6 +81,7 @@ check "large non-blocking only is commented" '[ "$(event true 301 "$nits")" = CO
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"; mysql $MYSQL_ARGS -e "DROP DATABASE IF EXISTS $TEST_DB"' EXIT
 for f in review.sh db.sql; do sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/$f" >"$TMP/$f"; done
+cp "$ROOT/ci.jq" "$TMP/"; mkdir "$TMP/dashboard"
 gh() {
   case "$*" in
     "search prs"*) echo '[{"url":"u","number":7,"title":"t","repository":{"nameWithOwner":"o/r"}}]' ;;
@@ -87,15 +101,38 @@ check "re-request on same commit posts nothing" '[ ! -e "$TMP/unexpected" ] && g
 check "re-request notifies exactly once" '[ "$(wc -l <"$TMP/notified" | tr -d " ")" = 1 ]'
 check "PR settings are never loaded" 'grep -q -- "--setting-sources user" "$ROOT/review.sh"'
 
+# Full review path with Claude and git stubbed: CI is read again after the review.
+git() { case "$*" in *"worktree add"*) mkdir -p "${@: -2:1}" ;; esac; }
+perl() { echo '{"is_error":false,"structured_output":{"summary":"s","findings":[]}}'; }
+eval "real_$(declare -f gh)"
+gh() {
+  case "$*" in
+    "pr view"*"--json headRefOid,statusCheckRollup"*)
+      echo "{\"headRefOid\":\"$HEAD_AFTER\",\"statusCheckRollup\":[{\"name\":\"t\",\"status\":\"$CI_AFTER\",\"conclusion\":\"SUCCESS\"}]}" ;;
+    "pr view"*) real_gh "$@" | sed 's/"abc"/"new"/' ;;
+    *) real_gh "$@" ;;
+  esac
+}
+export -f git perl gh real_gh
+full() { # full <head after review> <ci status after review>: prints the event it would post
+  HEAD_AFTER=$1 CI_AFTER=$2 DRY_RUN=1 MYSQL_ARGS="$MYSQL_ARGS" STATE_DIR="$TMP/state" CACHE_DIR="$TMP/cache" \
+    bash "$TMP/review.sh" 2>&1 | sed -n 's/^  "event": "\(.*\)",$/\1/p'
+}
+check "full run approves when CI passed" '[ "$(full new COMPLETED)" = APPROVE ]'
+check "full run holds while CI runs" '[ "$(full new IN_PROGRESS)" = COMMENT ]'
+check "full run holds when commits were pushed" '[ "$(full newer COMPLETED)" = COMMENT ]'
+check "CI badge saved for the dashboard" '[ "$(jq -r ".queue[0].ci.state" "$TMP/state/status.json")" = none ]'
+unset -f git perl gh real_gh
+
 # Dashboard approve: only the exact open commit, saved without losing the title.
-sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/dashboard/serve.py" >"$TMP/serve.py"
+sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/dashboard/serve.py" >"$TMP/dashboard/serve.py"
 cat >"$TMP/check.py" <<'PY'
 import json, os, sys
 from types import SimpleNamespace as R
-sys.path.insert(0, os.environ["TMP"])
+sys.path.insert(0, os.environ["TMP"] + "/dashboard")
 import serve
 sha, posts = "a" * 40, []
-pr = {"headRefOid": sha, "state": "OPEN", "title": "x'); DROP TABLE events; -- ✅", "url": "u"}
+pr = {"headRefOid": sha, "state": "OPEN", "title": "x'); DROP TABLE events; -- ✅", "url": "u", "ci": {"state": "fail", "names": ["t"]}}
 def gh(*args, stdin=None):
     if args[0] == "pr":
         return R(returncode=0, stdout=json.dumps(pr), stderr="")
@@ -107,7 +144,11 @@ assert serve.approve("../x", 9, "zz")[0] == 400
 assert serve.approve("o/r", 9, sha, "x" * 2001)[0] == 400
 pr["state"] = "MERGED"; assert serve.approve("o/r", 9, sha)[0] == 409
 assert posts == []
-pr["state"] = "OPEN"; assert serve.approve("o/r", 9, sha, " LGTM 'ok' ") == (200, "")
+pr["state"] = "OPEN"
+assert serve.approve("o/r", 9, sha) == (412, "fail|CI failing: t")
+assert serve.approve("o/r", 9, sha, "", "pending")[0] == 412  # CI got worse since the warning
+assert posts == []
+assert serve.approve("o/r", 9, sha, " LGTM 'ok' ", "fail") == (200, "")
 assert posts == [{"commit_id": sha, "event": "APPROVE", "body": "LGTM 'ok'"}]
 saved = json.loads(serve.events_jsonl().splitlines()[-1])
 assert saved["status"] == "approved" and saved["title"] == pr["title"] and saved["message"] == "LGTM 'ok'"

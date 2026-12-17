@@ -7,6 +7,9 @@ as a review under your GitHub account.
 - Each finding is tagged 🔴 **Blocking** or 🟡 **Non-blocking**, inline on the diff.
 - Nothing blocking → the PR is **approved**, with any non-blocking findings as comments
   (set `AUTO_APPROVE=false` to only comment).
+- Auto-approval also needs a small PR (`APPROVE_MAX_LINES`), CI that isn't failing or
+  still running (no CI is fine), and no commits pushed during the review. Otherwise it
+  comments and says why; approve those from the dashboard.
 - Blocking findings → a `COMMENT` review (it never requests changes).
 
 Runs locally on your Mac via launchd every 15 minutes, so it only runs while the
@@ -52,8 +55,9 @@ now with a timer, the PRs still waiting on you, and a history of reviews. Each h
 row links to the PR and to the posted review; expand it to see the summary and
 every finding. **Approve** (in the waiting list, or inside an expanded history row)
 approves the PR on GitHub as you, after a second confirming click, with an optional
-message. It refuses if the
-PR is closed or has commits newer than the ones shown. It reads `status.json` and `events.jsonl` from
+message. It refuses if the PR is closed or has commits newer than the ones shown, and
+asks again if CI is failing or still running. CI badges refresh on each run; the check
+when you approve is live. It reads `status.json` and `events.jsonl` from
 `~/.local/state/pr-autoreview`.
 
 ## Repo notes

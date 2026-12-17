@@ -83,7 +83,7 @@ write_status() { # write_status <running:true|false> <queue-json>
     --arg dry "$DRY_RUN" --argjson max "$MAX_PRS_PER_RUN" --argjson interval "$INTERVAL_SECONDS" \
     '{running: $running, updated: $time, dry_run: ($dry == "1"), max_per_run: $max,
       next_run: (if $running then null else (now + $interval | todate) end),
-      queue: ($queue | map({url, number, title, repo: .repository.nameWithOwner}))}' \
+      queue: ($queue | map({url, number, title, repo: .repository.nameWithOwner, ci}))}' \
     >"$STATE_DIR/status.json.tmp" && mv "$STATE_DIR/status.json.tmp" "$STATE_DIR/status.json"
 }
 
@@ -104,6 +104,11 @@ for o in $OWNERS; do search_args+=(--owner "$o"); done
 prs="$(gh search prs "${search_args[@]}")"
 me="$(gh api user -q .login)"
 log "found $(jq length <<<"$prs") PR(s) awaiting review"
+# Keep the last known CI badges until this run refreshes them below.
+if [ -s "$STATE_DIR/status.json" ]; then
+  prs="$(jq --slurpfile old "$STATE_DIR/status.json" \
+    'map(.url as $u | .ci = ([$old[0].queue[]? | select(.url == $u) | .ci][0]))' <<<"$prs")"
+fi
 write_status true "$prs"
 
 done_count=0
@@ -118,7 +123,10 @@ while read -r pr <&3; do
   sha=""
   [[ " $EXCLUDE_REPOS " == *" $repo "* ]] && continue
 
-  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,additions,deletions)"
+  meta="$(gh pr view "$url" --json headRefOid,baseRefName,title,body,author,additions,deletions,statusCheckRollup)"
+  prs="$(jq --arg u "$url" --argjson ci "$(jq -c -f "$ROOT/ci.jq" <<<"$meta")" \
+    'map(if .url == $u then .ci = $ci else . end)' <<<"$prs")"
+  write_status true "$prs"
   sha="$(jq -r .headRefOid <<<"$meta")"
   base="$(jq -r .baseRefName <<<"$meta")"
   # Include the latest review request (to me or a team) in the key, so a
@@ -253,15 +261,30 @@ $others
     fi
     review="$(jq '.structured_output' <<<"$out")"
 
+    # CI may have finished, or new commits arrived, while Claude was reading.
+    if now="$(gh pr view "$url" --json headRefOid,statusCheckRollup)"; then
+      ci="$(jq -c -f "$ROOT/ci.jq" <<<"$now")"
+      [ "$(jq -r .headRefOid <<<"$now")" = "$sha" ] || ci='{"state":"moved","names":[]}'
+    else
+      ci='{"state":"unknown","names":[]}'
+    fi
+
     payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" \
-      --argjson lines "$lines" --argjson max "$APPROVE_MAX_LINES" '
+      --argjson lines "$lines" --argjson max "$APPROVE_MAX_LINES" --argjson ci "$ci" '
       def tag: if .severity == "blocking" then "🔴 **Blocking**" else "🟡 **Non-blocking**" end;
       (.findings // []) as $f
       | ($f | map(select(.severity == "blocking")) | length) as $b
       | ($f | length - $b) as $nb
       | ($f | map(select(.path != "" and .line > 0))) as $inline
       | ($f | map(select(.path == "" or .line <= 0))) as $general
-      | ($b == 0 and $approve == "true" and $lines <= $max) as $approved
+      | ($ci.names | if length > 0 then " (" + (map("`\(.)`") | join(", ")) + ")" else "" end) as $checks
+      | [ (if $lines > $max then "\($lines) changed lines is over the \($max)-line limit, so this needs a human review" else empty end),
+          (if $ci.state == "fail" then "CI is failing\($checks)"
+           elif $ci.state == "pending" then "CI is still running\($checks)"
+           elif $ci.state == "moved" then "new commits were pushed during this review"
+           elif $ci.state == "unknown" then "CI status could not be read"
+           else empty end) ] as $held
+      | ($b == 0 and $approve == "true" and $held == []) as $approved
       | {
           commit_id: $sha,
           event: (if $approved then "APPROVE" else "COMMENT" end),
@@ -270,7 +293,7 @@ $others
              elif $b > 0 then "**\($b) blocking**, \($nb) non-blocking — please address the blocking items before merging."
              else "**0 blocking**, \($nb) non-blocking — nothing here should hold up the merge." end)
             + (if $b == 0 and $approve == "true" and ($approved | not)
-               then " Not auto-approved: \($lines) changed lines is over the \($max)-line limit, so this needs a human review."
+               then " Not auto-approved: \($held | join("; "))."
                else "" end),
             "",
             .summary,
