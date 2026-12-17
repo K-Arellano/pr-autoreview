@@ -24,8 +24,8 @@ Mac is awake and you are logged in.
    comment points outside the diff, it retries with comments folded into the body.
 5. Records `owner/repo#N@sha@<latest review request time>` in
    `~/.local/state/pr-autoreview/reviewed.txt`. Submitting a review clears the request,
-   so a PR comes back only when re-requested, and is then reviewed again, even with
-   no new commits.
+   so a PR comes back only when re-requested. With new commits it is reviewed again;
+   without, nothing is posted: you get one notification and the request stays yours.
 
 ## Setup
 

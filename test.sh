@@ -63,4 +63,28 @@ check "blocking findings never approved" '[ "$(event true 10 "$dirty")" = COMMEN
 check "non-blocking only is approved" '[ "$(event true 10 "$nits")" = APPROVE ]'
 check "large non-blocking only is commented" '[ "$(event true 301 "$nits")" = COMMENT ]'
 
+# Whole script, with gh stubbed: a re-request on an already reviewed commit posts
+# nothing, notifies once, and is not handled again on the next run.
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"; mysql $MYSQL_ARGS -e "DROP DATABASE IF EXISTS $TEST_DB"' EXIT
+for f in review.sh db.sql; do sed "s/pr_autoreview/$TEST_DB/g" "$ROOT/$f" >"$TMP/$f"; done
+gh() {
+  case "$*" in
+    "search prs"*) echo '[{"url":"u","number":7,"title":"t","repository":{"nameWithOwner":"o/r"}}]' ;;
+    "api user"*) echo me ;;
+    "pr view"*) echo '{"headRefOid":"abc","baseRefName":"main","title":"t","body":"","author":{"login":"a"},"additions":1,"deletions":0}' ;;
+    *timeline*) echo 2026-01-01T00:00:00Z ;;
+    *) echo "$*" >>"$TMP/unexpected" ;;
+  esac
+}
+osascript() { echo notified >>"$TMP/notified"; }
+curl() { :; }
+export TMP; export -f gh osascript curl
+for _ in 1 2; do
+  DRY_RUN=0 MYSQL_ARGS="$MYSQL_ARGS" STATE_DIR="$TMP/state" CACHE_DIR="$TMP/cache" bash "$TMP/review.sh" >>"$TMP/log" 2>&1 || echo "exit $?" >>"$TMP/unexpected"
+done
+check "re-request on same commit posts nothing" '[ ! -e "$TMP/unexpected" ] && grep -q "already reviewed" "$TMP/log"'
+check "re-request notifies exactly once" '[ "$(wc -l <"$TMP/notified" | tr -d " ")" = 1 ]'
+check "PR settings are never loaded" 'grep -q -- "--setting-sources user" "$ROOT/review.sh"'
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

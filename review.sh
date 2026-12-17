@@ -131,6 +131,17 @@ while read -r pr <&3; do
   [ -n "$(db <<<"SELECT 1 FROM reviewed WHERE pr_key = $(sqlstr "$key")")" ] && continue
   [ "$(db <<<"SELECT attempts FROM failures WHERE pr_key = $(sqlstr "$key")")" -ge "$MAX_ATTEMPTS" ] 2>/dev/null && continue
 
+  # Re-requested with no new commits: hand it to you instead of posting again.
+  # A repeat post clears the request, which invites another re-request, forever.
+  if [ -n "$(same_sha_review "$repo" "$num" "$sha")" ]; then
+    log "already reviewed $url at $sha; leaving the re-request for you"
+    if [ "$DRY_RUN" != "1" ]; then
+      db <<<"INSERT IGNORE INTO reviewed VALUES ($(sqlstr "$key"))"
+      notify "👀 $repo#$num needs you" "Re-requested with no new commits: $title"
+    fi
+    continue
+  fi
+
   lines="$(jq '.additions + .deletions' <<<"$meta")"
 
   log "reviewing $url ($sha)"
@@ -140,11 +151,6 @@ while read -r pr <&3; do
   set +e
   (
     set -euo pipefail
-    # Re-requested with no new commits: post the same review again, skip Claude.
-    review="$(same_sha_review "$repo" "$num" "$sha")"
-    if [ -n "$review" ]; then
-      log "no new commits since the last review; repeating it"
-    else # (body not indented: it holds multi-line prompt strings)
     REPO_DIR="$CACHE_DIR/repos/${repo//\//__}"
     if [ ! -d "$REPO_DIR/.git" ]; then
       gh repo clone "$repo" "$REPO_DIR" -- --filter=blob:none --no-checkout --quiet
@@ -221,6 +227,8 @@ $others
 
     # perl's alarm survives exec, so claude is killed if it runs past the timeout
     # (macOS has no `timeout`). A hung review would otherwise hold the lock forever.
+    # --setting-sources user: never load the PR's own .claude/settings.json, whose
+    # hooks would run arbitrary commands on this machine.
     rc=0
     out="$(cd "$WT" && perl -e 'alarm shift; exec @ARGV' "$CLAUDE_TIMEOUT" claude -p "$prompt" \
       --output-format json \
@@ -228,7 +236,7 @@ $others
       --allowedTools "Read" "Grep" "Glob" "Skill" \
         "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git blame:*)" \
       --disallowedTools "Edit" "Write" "NotebookEdit" "WebFetch" "WebSearch" "Agent" \
-      --strict-mcp-config --no-session-persistence \
+      --setting-sources user --strict-mcp-config --no-session-persistence \
       ${MODEL:+--model "$MODEL"} </dev/null)" || rc=$?
     if [ "$rc" -ne 0 ]; then
       reason="$([ "$rc" -eq 142 ] && echo "timed out after ${CLAUDE_TIMEOUT}s" || echo "exited with code $rc")"
@@ -244,7 +252,6 @@ $others
       exit 2
     fi
     review="$(jq '.structured_output' <<<"$out")"
-    fi
 
     payload="$(jq --arg sha "$sha" --arg approve "$AUTO_APPROVE" \
       --argjson lines "$lines" --argjson max "$APPROVE_MAX_LINES" '
